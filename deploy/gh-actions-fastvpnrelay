@@ -1,17 +1,21 @@
 #!/usr/bin/env bash
 # Forced command for the GitHub Actions deploy key on orangevps.
-# Accepts exactly: deploy <run_id> <sha>
+# sshd passes the client's remote command in SSH_ORIGINAL_COMMAND; accept
+# exactly: deploy <run_id> <sha>
 set -euo pipefail
 
-if [[ $# -ne 3 || "$1" != "deploy" || ! "$2" =~ ^[0-9]+$ || ! "$3" =~ ^[0-9a-f]{7,40}$ ]]; then
+CMD="${SSH_ORIGINAL_COMMAND:-}"
+if [[ ! "$CMD" =~ ^deploy[[:space:]]+([0-9]+)[[:space:]]+([0-9a-f]{7,40})$ ]]; then
     echo "forbidden command" >&2
     exit 1
 fi
+RUN_ID="${BASH_REMATCH[1]}"
+SHA="${BASH_REMATCH[2]}"
 
-RUN_ID="$2"
-SHA="$3"
 DIR=$(mktemp -d /home/code/.cache/fvr-deploy.XXXXXX)
 trap 'rm -rf "$DIR"' EXIT
 
 gh run download "$RUN_ID" --repo MythEclipse/fastvpnrelay --name fastvpnrelay-linux-amd64 --dir "$DIR"
+tar -xzf "$DIR/fastvpnrelay-linux-amd64.tar.gz" -C "$DIR"
+rm -f "$DIR/fastvpnrelay-linux-amd64.tar.gz"
 sudo -n /opt/fastvpnrelay/deploy.sh "$DIR" "$SHA"

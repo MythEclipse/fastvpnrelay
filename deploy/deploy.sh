@@ -14,7 +14,11 @@ CONF=/etc/fastvpnrelay
 [[ -x "$ARTIFACT_DIR/fastvpnrelay" ]] || { echo "binary missing in artifact" >&2; exit 1; }
 
 mkdir -p "$RELEASES" "$CONF"
-PREV=$(readlink -f "$CURRENT" 2>/dev/null || true)
+if [[ -L "$CURRENT" ]]; then
+    PREV=$(readlink -f "$CURRENT" 2>/dev/null || true)
+else
+    PREV=""
+fi
 NEW="$RELEASES/$SHA"
 rm -rf "$NEW"
 mkdir -p "$NEW"
@@ -31,26 +35,31 @@ install -d -m 0700 "$CONF"
 if [[ -f "$CONF/tokens.json" ]]; then chmod 0600 "$CONF/tokens.json"; fi
 if [[ -f "$CONF/admin.token" ]]; then chmod 0600 "$CONF/admin.token"; fi
 
-ln -sfn "$NEW" "$CURRENT"
+ln -sfn "$NEW" "$CURRENT.link"
+mv -Tf "$CURRENT.link" "$CURRENT"
 systemctl daemon-reload
-systemctl enable --now fastvpnrelay.service >/dev/null 2>&1 || true
+systemctl enable fastvpnrelay.service >/dev/null 2>&1 || true
 systemctl restart fastvpnrelay.service
 
-for _ in $(seq 1 20); do
+HEALTH_OK=0
+for _ in $(seq 1 25); do
     if curl -fsS --max-time 2 http://127.0.0.1:18900/health >/dev/null 2>&1; then
-        echo "deployed $SHA (health ok)"
+        HEALTH_OK=1
         break
     fi
     sleep 1
 done
-if ! curl -fsS --max-time 2 http://127.0.0.1:18900/health >/dev/null 2>&1; then
-    echo "health check failed; rolling back to $PREV" >&2
+if [[ "$HEALTH_OK" -ne 1 ]]; then
+    echo "health check failed; rolling back to ${PREV:-<none>}" >&2
+    journalctl -u fastvpnrelay -n 15 --no-pager >&2 || true
     if [[ -n "$PREV" && -x "$PREV/fastvpnrelay" ]]; then
-        ln -sfn "$PREV" "$CURRENT"
+        ln -sfn "$PREV" "$CURRENT.link"
+        mv -Tf "$CURRENT.link" "$CURRENT"
         systemctl restart fastvpnrelay.service
     fi
     exit 1
 fi
+echo "deployed $SHA (health ok)"
 
 # Keep only the 5 most recent releases.
 find "$RELEASES" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\n' \

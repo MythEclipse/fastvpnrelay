@@ -225,7 +225,8 @@ impl Relay {
             let relay = Arc::clone(self);
             tokio::spawn(async move { crate::admin::serve(listener, relay).await });
         }
-        Ok(())
+        // Keep the service alive in production; listeners run in background tasks.
+        std::future::pending::<Result<()>>().await
     }
 
     pub async fn serve_plain(self: Arc<Self>, listener: TcpListener) {
