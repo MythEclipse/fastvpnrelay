@@ -1,30 +1,53 @@
-# fastvpnrelay
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="public/images/brand-logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="public/images/brand-logo-light.svg">
+    <img alt="FastVPN Relay" src="public/images/brand-logo-dark.svg" height="56">
+  </picture>
+</p>
 
-Authenticated public HTTP/HTTPS proxy relay in front of the private FastVPN
-(Namecheap / Gluetun) egress proxy on orangevps. Public clients receive a
-revocable relay token; the VPN login and the local `:18888` proxy never leave
-the server.
+<p align="center">
+  <strong>Public &amp; Authenticated HTTPS Proxy Relay with Live Usage Analytics &amp; VPN Exit Rotation</strong>
+</p>
+
+<p align="center">
+  <img alt="FastVPN Relay Pixel Art Banner" src="public/og-image.png" width="760">
+</p>
+
+<p align="center">
+  <code>Laravel for Rust 0.5</code> · <code>Halogen 0.7</code> · <code>Public 512 KiB/s</code> · <code>Auth Unlimited</code> · <code>SSRF Guard</code>
+</p>
+
+Authenticated &amp; public HTTP/HTTPS proxy relay in front of the private FastVPN
+(Namecheap / Gluetun) egress proxy on orangevps. Public traffic works out of the
+box with a shared 512 KiB/s global bandwidth cap, while authenticated clients
+using a revocable relay token get unlimited bandwidth; the VPN login and the
+local `:18888` proxy never leave the server.
 
 The relay is a single Laravel for Rust (0.5) crate with a Halogen (0.7) admin
-panel: the proxy hot path lives in `src/proxy/`, keys and usage are stored in
-SQLite and managed from `/admin`, and the same binary serves the Laravel
-application (`migrate`, `relay:*` console commands) and the proxy (`serve`).
+panel styled after 9Router (`#E56A4A` coral + pixel-art branding): the proxy hot
+path lives in `src/proxy/`, keys and usage are stored in SQLite and managed from
+`/admin`, and the same binary serves the Laravel application (`migrate`,
+`relay:*` console commands) and the proxy (`serve`).
 
 ## How it works
 
 ```
-public client ──(TLS + relay token)──▶ fastvpnrelay :18443
-                                          │  ├── /admin, /up, /  → Laravel + Halogen
-                                          │  │
-                                          │  └── CONNECT <validated public IP>:<port>
-                                          ▼
-                                   FastVPN proxy :18888 (loopback only)
-                                          │
-                                          ▼
-                                   Namecheap OpenVPN exit (Gluetun)
-                                          │
-                                          ▼
-                                        internet
+client ──(TLS, optional token)──▶ fastvpnrelay :18443
+                                     │  ├── /                → 302 /admin
+                                     │  ├── /admin/overview  → 9Router-style Halogen Dashboard
+                                     │  ├── /api/vpn, /rotate → VPN Status & Rotation API
+                                     │  │
+                                     │  └── CONNECT <validated public IP>:<port>
+                                     │      (wait_if_rotating + 1× transient retry)
+                                     ▼
+                              FastVPN proxy :18888 (loopback only)
+                                     │
+                                     ▼
+                              Namecheap OpenVPN exit (Gluetun)
+                                     │
+                                     ▼
+                                   internet
 ```
 
 - Rust + Tokio + rustls, full-duplex 64 KiB streaming (SSE, WebSocket, large
@@ -60,15 +83,22 @@ public client ──(TLS + relay token)──▶ fastvpnrelay :18443
 
 ## Admin panel (Halogen)
 
-`/admin` is the Halogen panel (`src/admin/`), backed by session auth and the
-`AdminPolicy` gate:
+`/` redirects to `/admin`, which opens the 9Router-inspired Halogen panel
+(`src/admin/`) styled with pixel-art branding (`#E56A4A` coral-orange &
+`#1a1a1a` obsidian), backed by session auth and the `AdminPolicy` gate:
 
-- **Relay Keys** — list/create/edit keys, toggle `enabled`, with the
-  `GenerateKey` and `RotateKey` actions. Creating a key shows the raw token
+- **Usage & Overview (`/admin/overview`)** — real-time telemetry dashboard with
+  tabs for `Overview`, `Live Stream`, `By Key & Host`, `Rotation`, and `Errors`:
+  5 KPI sparkline cards, live Relay Topology, sticky Live Requests Stream,
+  Recharts Traffic Over Time chart, 7×24 Activity Heatmap, searchable/sortable
+  key & host breakdowns, VPN exit status & rotation history, and one-click
+  `Rotate VPN Now`.
+- **Relay Keys (`/admin/keys`)** — list/create/edit keys, toggle `enabled`, with
+  the `GenerateKey` and `RotateKey` actions. Creating a key shows the raw token
   exactly once; only its hash is persisted.
-- **Relay Usages** — read-only log of allowed/denied proxy requests
-  (`key_name`, `method`, `host`, `port`, `allowed`, `reason`, byte counters).
-- **Rotate VPN** — asks the watchdog for a new exit IP.
+- **Relay Usages (`/admin/usage`)** — read-only log of allowed/denied proxy
+  requests (`key_name`, `method`, `host`, `port`, `allowed`, `reason`, byte
+  counters).
 
 Create the first panel user with:
 
@@ -177,7 +207,8 @@ DB_CONNECTION=sqlite DATABASE_URL='sqlite::memory:' cargo test
 
 Deployments are built and published from GitHub Actions: the `deploy` job
 builds the frontend (`npm run build`), builds the release binary, packages the
-binary plus `resources/` and `public/build/`, and invokes a restricted forced
+binary plus `resources/` and `public/` (including pixel-art logos, favicon, OG
+image, webmanifest, and built Halogen assets), and invokes a restricted forced
 command on orangevps (`deploy <run_id> <sha>`) which downloads the artifact
 with `gh`, runs `migrate --force`, swaps `/opt/fastvpnrelay/current`,
 restarts the systemd service, and verifies `/health` with automatic rollback.
