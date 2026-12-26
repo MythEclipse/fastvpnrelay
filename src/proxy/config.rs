@@ -78,10 +78,12 @@ struct ConfigFile {
 
 impl Config {
     pub fn load(path: Option<&Path>) -> Result<Self> {
+        let path = path
+            .map(Path::to_path_buf)
+            .or_else(|| std::env::var_os("FASTVPNRELAY_CONFIG").map(PathBuf::from));
         let file = match path {
             Some(p) => toml::from_str::<ConfigFile>(
-                &std::fs::read_to_string(p)
-                    .with_context(|| format!("reading config {}", p.display()))?,
+                &std::fs::read_to_string(&p).with_context(|| format!("reading config {}", p.display()))?,
             )
             .with_context(|| format!("parsing config {}", p.display()))?,
             None => ConfigFile::default(),
@@ -114,12 +116,7 @@ impl Config {
                 DEFAULT_ADMIN_LISTEN,
             )
             .parse()?,
-            upstream: env_or(
-                "FASTVPNRELAY_UPSTREAM",
-                file.upstream.as_deref(),
-                DEFAULT_UPSTREAM,
-            )
-            .parse()?,
+            upstream: env_or("FASTVPNRELAY_UPSTREAM", file.upstream.as_deref(), DEFAULT_UPSTREAM).parse()?,
             upstream_auth,
             rotate_url: env_or(
                 "FASTVPNRELAY_ROTATE_URL",
@@ -131,11 +128,7 @@ impl Config {
                 file.status_url.as_deref(),
                 DEFAULT_STATUS_URL,
             ),
-            tls_cert: env_path(
-                "FASTVPNRELAY_TLS_CERT",
-                file.tls_cert.as_deref(),
-                DEFAULT_CERT,
-            ),
+            tls_cert: env_path("FASTVPNRELAY_TLS_CERT", file.tls_cert.as_deref(), DEFAULT_CERT),
             tls_key: env_path("FASTVPNRELAY_TLS_KEY", file.tls_key.as_deref(), DEFAULT_KEY),
             tokens_file: env_path(
                 "FASTVPNRELAY_TOKENS_FILE",
@@ -148,41 +141,21 @@ impl Config {
                 DEFAULT_ADMIN_TOKEN_FILE,
             ),
             default_rpm: env_num("FASTVPNRELAY_DEFAULT_RPM", file.default_rpm, 60)?,
-            default_max_concurrent: env_num(
-                "FASTVPNRELAY_DEFAULT_MAX_CONCURRENT",
-                file.default_max_concurrent,
-                16,
-            )?,
-            max_header_bytes: env_num(
-                "FASTVPNRELAY_MAX_HEADER_BYTES",
-                file.max_header_bytes,
-                65_536,
-            )?,
-            connect_timeout_secs: env_num(
-                "FASTVPNRELAY_CONNECT_TIMEOUT_SECS",
-                file.connect_timeout_secs,
-                15,
-            )?,
+            default_max_concurrent: env_num("FASTVPNRELAY_DEFAULT_MAX_CONCURRENT", file.default_max_concurrent, 16)?,
+            max_header_bytes: env_num("FASTVPNRELAY_MAX_HEADER_BYTES", file.max_header_bytes, 65_536)?,
+            connect_timeout_secs: env_num("FASTVPNRELAY_CONNECT_TIMEOUT_SECS", file.connect_timeout_secs, 15)?,
             upstream_connect_timeout_secs: env_num(
                 "FASTVPNRELAY_UPSTREAM_CONNECT_TIMEOUT_SECS",
                 file.upstream_connect_timeout_secs,
                 12,
             )?,
             auto_rotate: env_bool("FASTVPNRELAY_AUTO_ROTATE", file.auto_rotate, false)?,
-            rotate_cooldown_secs: env_num(
-                "FASTVPNRELAY_ROTATE_COOLDOWN_SECS",
-                file.rotate_cooldown_secs,
-                20,
-            )?,
+            rotate_cooldown_secs: env_num("FASTVPNRELAY_ROTATE_COOLDOWN_SECS", file.rotate_cooldown_secs, 20)?,
             allowed_ports: file.allowed_ports,
-            blocked_ports: file.blocked_ports.unwrap_or_else(|| {
-                vec![22, 23, 25, 110, 143, 465, 587, 993, 995, 3306, 5432, 6379]
-            }),
-            allow_private_targets: env_bool(
-                "FASTVPNRELAY_ALLOW_PRIVATE_TARGETS",
-                file.allow_private_targets,
-                false,
-            )?,
+            blocked_ports: file
+                .blocked_ports
+                .unwrap_or_else(|| vec![22, 23, 25, 110, 143, 465, 587, 993, 995, 3306, 5432, 6379]),
+            allow_private_targets: env_bool("FASTVPNRELAY_ALLOW_PRIVATE_TARGETS", file.allow_private_targets, false)?,
             max_concurrent_connections: env_num(
                 "FASTVPNRELAY_MAX_CONCURRENT_CONNECTIONS",
                 file.max_concurrent_connections,

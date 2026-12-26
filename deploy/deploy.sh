@@ -9,20 +9,31 @@ APP=/opt/fastvpnrelay
 RELEASES="$APP/releases"
 CURRENT="$APP/current"
 CONF=/etc/fastvpnrelay
+DB_DIR=/var/lib/fastvpnrelay
+ENV_FILE="$CONF/app.env"
 
 [[ "$SHA" =~ ^[0-9a-f]{7,40}$ ]] || { echo "invalid sha" >&2; exit 1; }
 [[ -x "$ARTIFACT_DIR/fastvpnrelay" ]] || { echo "binary missing in artifact" >&2; exit 1; }
 
-mkdir -p "$RELEASES" "$CONF"
+mkdir -p "$RELEASES" "$CONF" "$DB_DIR"
+chmod 700 "$CONF" "$DB_DIR"
 if [[ -L "$CURRENT" ]]; then
     PREV=$(readlink -f "$CURRENT" 2>/dev/null || true)
 else
     PREV=""
 fi
+
 NEW="$RELEASES/$SHA"
 rm -rf "$NEW"
 mkdir -p "$NEW"
 install -m 0755 "$ARTIFACT_DIR/fastvpnrelay" "$NEW/fastvpnrelay"
+if [[ -d "$ARTIFACT_DIR/resources" ]]; then
+    cp -r "$ARTIFACT_DIR/resources" "$NEW/resources"
+fi
+if [[ -d "$ARTIFACT_DIR/public/build" ]]; then
+    mkdir -p "$NEW/public"
+    cp -r "$ARTIFACT_DIR/public/build" "$NEW/public/build"
+fi
 if [[ -f "$ARTIFACT_DIR/fastvpnrelay.service" ]]; then
     install -m 0644 "$ARTIFACT_DIR/fastvpnrelay.service" /etc/systemd/system/fastvpnrelay.service
 fi
@@ -30,10 +41,34 @@ if [[ ! -f "$CONF/config.toml" && -f "$ARTIFACT_DIR/fastvpnrelay.toml" ]]; then
     install -m 0644 "$ARTIFACT_DIR/fastvpnrelay.toml" "$CONF/config.toml"
 fi
 
-# Ensure secrets are never readable by anyone but root.
-install -d -m 0700 "$CONF"
-if [[ -f "$CONF/tokens.json" ]]; then chmod 0600 "$CONF/tokens.json"; fi
-if [[ -f "$CONF/admin.token" ]]; then chmod 0600 "$CONF/admin.token"; fi
+if [[ ! -f "$ENV_FILE" ]]; then
+    umask 077
+    APP_KEY="$(openssl rand -base64 32 | tr -d '\n')"
+    cat > "$ENV_FILE" <<EOF
+APP_NAME="FastVPN Relay"
+APP_ENV=production
+APP_KEY=base64:${APP_KEY}
+APP_DEBUG=false
+APP_URL=https://relay.asepharyana.my.id
+APP_TIMEZONE=UTC
+DB_CONNECTION=sqlite
+DATABASE_URL="sqlite:///var/lib/fastvpnrelay/relay.sqlite?mode=rwc&journal_mode=wal"
+SESSION_DRIVER=database
+EOF
+    chmod 600 "$ENV_FILE"
+fi
+
+ln -sfn "$ENV_FILE" "$NEW/.env"
+chmod 0600 "$CONF/tokens.json" "$CONF/admin.token" 2>/dev/null || true
+
+(
+  cd "$NEW"
+  set -a
+  # shellcheck disable=SC1090
+  . "$ENV_FILE"
+  set +a
+  FASTVPNRELAY_CONFIG="$CONF/config.toml" ./fastvpnrelay migrate --force
+)
 
 ln -sfn "$NEW" "$CURRENT.link"
 mv -Tf "$CURRENT.link" "$CURRENT"

@@ -42,8 +42,7 @@ pub struct TokenFile {
 impl TokenFile {
     pub fn load(path: &Path) -> Result<Self> {
         match std::fs::read_to_string(path) {
-            Ok(raw) => serde_json::from_str(&raw)
-                .with_context(|| format!("parsing tokens file {}", path.display())),
+            Ok(raw) => serde_json::from_str(&raw).with_context(|| format!("parsing tokens file {}", path.display())),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(err) => Err(err).with_context(|| format!("reading tokens file {}", path.display())),
         }
@@ -51,8 +50,7 @@ impl TokenFile {
 
     pub fn save(&self, path: &Path) -> Result<()> {
         let parent = path.parent().unwrap_or_else(|| Path::new("/"));
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
+        std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
         let json = serde_json::to_string_pretty(self)?;
         // Write via a temp file in the same directory and rename so a crash
         // cannot leave a half-written token store.
@@ -77,23 +75,11 @@ pub fn hash_token(token: &str) -> String {
 pub fn generate_token() -> String {
     let mut bytes = [0u8; 32];
     rand::rngs::OsRng.fill_bytes(&mut bytes);
-    format!(
-        "fvr_{}",
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
-    )
+    format!("fvr_{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
 }
 
-pub fn create_key(
-    path: &Path,
-    name: &str,
-    rpm: Option<u32>,
-    max_concurrent: Option<usize>,
-) -> Result<String> {
-    if name.is_empty()
-        || !name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    {
+pub fn create_key(path: &Path, name: &str, rpm: Option<u32>, max_concurrent: Option<usize>) -> Result<String> {
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
         bail!("key name must contain only letters, digits, '-' or '_'");
     }
     let mut file = TokenFile::load(path)?;
@@ -134,19 +120,11 @@ pub fn extract_token(headers: &[httparse::Header<'_>]) -> Option<String> {
             continue;
         }
         let value = std::str::from_utf8(header.value).ok()?.trim();
-        if let Some(rest) = value
-            .strip_prefix("Bearer ")
-            .or_else(|| value.strip_prefix("bearer "))
-        {
+        if let Some(rest) = value.strip_prefix("Bearer ").or_else(|| value.strip_prefix("bearer ")) {
             return Some(rest.trim().to_string());
         }
-        if let Some(rest) = value
-            .strip_prefix("Basic ")
-            .or_else(|| value.strip_prefix("basic "))
-        {
-            let decoded = base64::engine::general_purpose::STANDARD
-                .decode(rest.trim())
-                .ok()?;
+        if let Some(rest) = value.strip_prefix("Basic ").or_else(|| value.strip_prefix("basic ")) {
+            let decoded = base64::engine::general_purpose::STANDARD.decode(rest.trim()).ok()?;
             let text = String::from_utf8(decoded).ok()?;
             // Basic format is user:token; the username is a label and ignored.
             let (_, token) = text.split_once(':')?;
@@ -159,10 +137,7 @@ pub fn extract_token(headers: &[httparse::Header<'_>]) -> Option<String> {
     for header in headers {
         if header.name.eq_ignore_ascii_case("authorization") {
             let value = std::str::from_utf8(header.value).ok()?.trim();
-            if let Some(rest) = value
-                .strip_prefix("Bearer ")
-                .or_else(|| value.strip_prefix("bearer "))
-            {
+            if let Some(rest) = value.strip_prefix("Bearer ").or_else(|| value.strip_prefix("bearer ")) {
                 let token = rest.trim();
                 if !token.is_empty() {
                     return Some(token.to_string());
@@ -204,9 +179,7 @@ struct StoreState {
 impl KeyStore {
     pub fn load(path: PathBuf, default_rate: RateConfig) -> Result<Arc<Self>> {
         let file = TokenFile::load(&path)?;
-        let modified = std::fs::metadata(&path)
-            .ok()
-            .and_then(|m| m.modified().ok());
+        let modified = std::fs::metadata(&path).ok().and_then(|m| m.modified().ok());
         let mut keys = HashMap::new();
         for record in file.keys {
             if !record.enabled {
@@ -214,10 +187,7 @@ impl KeyStore {
             }
             let rate = RateConfig {
                 rpm: record.rpm.unwrap_or(default_rate.rpm).max(1),
-                max_concurrent: record
-                    .max_concurrent
-                    .unwrap_or(default_rate.max_concurrent)
-                    .max(1),
+                max_concurrent: record.max_concurrent.unwrap_or(default_rate.max_concurrent).max(1),
             };
             keys.insert(
                 record.token_hash.clone(),
@@ -240,9 +210,7 @@ impl KeyStore {
     /// Reload from disk if the file changed. Revoked keys disappear immediately;
     /// existing keys keep their rate-limit windows.
     pub async fn maybe_reload(&self) {
-        let modified = std::fs::metadata(&self.path)
-            .ok()
-            .and_then(|m| m.modified().ok());
+        let modified = std::fs::metadata(&self.path).ok().and_then(|m| m.modified().ok());
         let mut state = self.state.lock().await;
         if modified == state.modified {
             return;
@@ -256,20 +224,14 @@ impl KeyStore {
                     }
                     let rate = RateConfig {
                         rpm: record.rpm.unwrap_or(self.default_rate.rpm).max(1),
-                        max_concurrent: record
-                            .max_concurrent
-                            .unwrap_or(self.default_rate.max_concurrent)
-                            .max(1),
+                        max_concurrent: record.max_concurrent.unwrap_or(self.default_rate.max_concurrent).max(1),
                     };
                     let existing = state.keys.remove(&record.token_hash);
                     next.insert(
                         record.token_hash.clone(),
                         KeyState {
                             record,
-                            window_start: existing
-                                .as_ref()
-                                .map(|e| e.window_start)
-                                .unwrap_or_else(Instant::now),
+                            window_start: existing.as_ref().map(|e| e.window_start).unwrap_or_else(Instant::now),
                             used: existing.as_ref().map(|e| e.used).unwrap_or(0),
                             active: existing.as_ref().map(|e| e.active).unwrap_or(0),
                             rate,
@@ -293,11 +255,7 @@ impl KeyStore {
 
     /// Authenticate and consume one request slot. Returns the matched key name
     /// and an RAII guard releasing the concurrency slot on drop.
-    pub async fn authorize(
-        &self,
-        token: &str,
-        global: Arc<Semaphore>,
-    ) -> Result<Authorized, AuthError> {
+    pub async fn authorize(&self, token: &str, global: Arc<Semaphore>) -> Result<Authorized, AuthError> {
         // Always scan all keys so comparison time does not depend on which key matched.
         let digest = Sha256::digest(token.as_bytes());
         let mut state = self.state.lock().await;
@@ -313,10 +271,7 @@ impl KeyStore {
         };
         // HashMap lookup is safe now; re-check the same hash under the lock.
         let key_hash = hash_token(token);
-        let key = state
-            .keys
-            .get_mut(&key_hash)
-            .ok_or(AuthError::Unauthorized)?;
+        let key = state.keys.get_mut(&key_hash).ok_or(AuthError::Unauthorized)?;
 
         let now = Instant::now();
         if now.duration_since(key.window_start) >= Duration::from_secs(60) {
@@ -324,22 +279,16 @@ impl KeyStore {
             key.used = 0;
         }
         if key.used >= key.rate.rpm {
-            return Err(AuthError::RateLimited {
-                retry_after_secs: 60,
-            });
+            return Err(AuthError::RateLimited { retry_after_secs: 60 });
         }
         if key.active >= key.rate.max_concurrent {
-            return Err(AuthError::RateLimited {
-                retry_after_secs: 5,
-            });
+            return Err(AuthError::RateLimited { retry_after_secs: 5 });
         }
         // Acquire the global slot without holding the key-store mutex.
         let permit = global
             .clone()
             .try_acquire_owned()
-            .map_err(|_| AuthError::RateLimited {
-                retry_after_secs: 5,
-            })?;
+            .map_err(|_| AuthError::RateLimited { retry_after_secs: 5 })?;
         key.used += 1;
         key.active += 1;
         Ok(Authorized {
@@ -421,10 +370,7 @@ mod tests {
 
     #[test]
     fn malformed_basic_is_rejected() {
-        let raw = format!(
-            "Basic {}",
-            base64::engine::general_purpose::STANDARD.encode("nocolon")
-        );
+        let raw = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("nocolon"));
         let headers = [httparse::Header {
             name: "Proxy-Authorization",
             value: raw.as_bytes(),
@@ -451,18 +397,14 @@ mod tests {
         assert_eq!(a.name, "alice");
         assert_eq!(
             store.authorize(&token, global.clone()).await.unwrap_err(),
-            AuthError::RateLimited {
-                retry_after_secs: 5
-            }
+            AuthError::RateLimited { retry_after_secs: 5 }
         );
         drop(a);
         let b = store.authorize(&token, global.clone()).await.unwrap();
         assert_eq!(b.name, "alice");
         assert_eq!(
             store.authorize(&token, global.clone()).await.unwrap_err(),
-            AuthError::RateLimited {
-                retry_after_secs: 60
-            }
+            AuthError::RateLimited { retry_after_secs: 60 }
         );
         drop(b);
         revoke_key(&path, "alice").unwrap();

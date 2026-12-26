@@ -1,0 +1,153 @@
+{
+  "v": 1,
+  "slug": "usage",
+  "modelLabel": "relay usage",
+  "pluralModelLabel": "relay usages",
+  "navigationLabel": "Relay Usages",
+  "recordRouteKeyName": "id",
+  "recordTitleAttribute": "host",
+  "form": {
+    "columns": {
+      "default": 1,
+      "md": 2
+    },
+    "components": []
+  },
+  "table": {
+    "columns": [
+      {
+        "component": "TextColumn",
+        "name": "created_at",
+        "label": "Time",
+        "sortable": true,
+        "searchable": false,
+        "toggleable": false
+      },
+      {
+        "component": "TextColumn",
+        "name": "key_name",
+        "label": "Key",
+        "sortable": false,
+        "searchable": true,
+        "toggleable": false
+      },
+      {
+        "component": "TextColumn",
+        "name": "method",
+        "label": "Method",
+        "sortable": false,
+        "searchable": false,
+        "toggleable": false
+      },
+      {
+        "component": "TextColumn",
+        "name": "host",
+        "label": "Host",
+        "sortable": false,
+        "searchable": true,
+        "toggleable": false,
+        "card": "title"
+      },
+      {
+        "component": "TextColumn",
+        "name": "port",
+        "label": "Port",
+        "sortable": false,
+        "searchable": false,
+        "toggleable": false,
+        "card": "meta"
+      },
+      {
+        "component": "TextColumn",
+        "name": "allowed",
+        "label": "Allowed",
+        "sortable": false,
+        "searchable": false,
+        "toggleable": false,
+        "card": "meta"
+      },
+      {
+        "component": "TextColumn",
+        "name": "reason",
+        "label": "Reason",
+        "sortable": false,
+        "searchable": false,
+        "toggleable": false
+      },
+      {
+        "component": "TextColumn",
+        "name": "bytes_in",
+        "label": "Bytes in",
+        "sortable": false,
+        "searchable": false,
+        "toggleable": false
+      },
+      {
+        "component": "TextColumn",
+        "name": "bytes_out",
+        "label": "Bytes out",
+        "sortable": false,
+        "searchable": false,
+        "toggleable": false
+      }
+    ],
+    "filters": [
+      {
+        "component": "TernaryFilter",
+        "name": "allowed",
+        "label": "Allowed"
+      }
+    ],
+    "recordActions": [
+      {
+        "group": [
+          {
+            "name": "edit",
+            "label": "Edit",
+            "icon": "pencil",
+            "requiresConfirmation": false
+          },
+          {
+            "name": "delete",
+            "label": "Delete",
+            "icon": "trash",
+            "color": "danger",
+            "requiresConfirmation": true,
+            "modalWidth": "md"
+          }
+        ]
+      }
+    ],
+    "toolbarActions": [
+      {
+        "name": "delete",
+        "label": "Delete",
+        "icon": "trash",
+        "color": "danger",
+        "requiresConfirmation": true,
+        "modalWidth": "md",
+        "deselectRecordsAfterCompletion": true
+      }
+    ],
+    "headerActions": [],
+    "createAnother": true,
+    "searchable": true,
+    "paginationPageOptions": [
+      10,
+      25,
+      50,
+      100
+    ],
+    "defaultPaginationPageOption": 10,
+    "maxSelectableRecords": 1000,
+    "filtersLayout": "dropdown",
+    "filtersFormColumns": {
+      "default": 1,
+      "md": 2,
+      "2xl": 3,
+      "4xl": 4
+    },
+    "filtersFormWidth": "sm"
+  },
+  "formActionsAreSticky": true
+}
