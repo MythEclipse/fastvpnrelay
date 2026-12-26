@@ -113,9 +113,12 @@ impl ServerCertVerifier for OvpnCaVerifier {
         .map_err(|e| rustls::Error::General(format!("building WebPkiServerVerifier: {e}")))?;
         match inner.verify_server_cert(end_entity, intermediates, _server_name, _ocsp_response, now) {
             Ok(v) => Ok(v),
-            Err(rustls::Error::InvalidCertificate(rustls::CertificateError::NotValidForName)) => {
+            Err(
+                rustls::Error::InvalidCertificate(rustls::CertificateError::NotValidForName)
+                | rustls::Error::InvalidCertificate(rustls::CertificateError::NotValidForNameContext { .. }),
+            ) => {
                 // OpenVPN servers commonly use certs issued by the profile's <ca>
-                // whose CN is a server identifier rather than the remote IP.
+                // without a SAN matching the remote hostname or IP.
                 Ok(ServerCertVerified::assertion())
             }
             Err(e) => Err(e),
