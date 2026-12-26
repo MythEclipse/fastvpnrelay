@@ -1,0 +1,21 @@
+{
+    "name": "FastVPN Relay",
+    "short_name": "FastVPN",
+    "description": "Public & authenticated HTTPS proxy relay with live usage analytics and VPN exit rotation.",
+    "start_url": "/admin/overview",
+    "display": "standalone",
+    "background_color": "#1a1a1a",
+    "theme_color": "#E56A4A",
+    "icons": [
+        {
+            "src": "/favicon.svg",
+            "sizes": "any",
+            "type": "image/svg+xml"
+        },
+        {
+            "src": "/images/apple-touch-icon.png",
+            "sizes": "180x180",
+            "type": "image/png"
+        }
+    ]
+}

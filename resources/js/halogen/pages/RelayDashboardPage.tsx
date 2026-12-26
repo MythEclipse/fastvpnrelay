@@ -8,15 +8,17 @@ import { TopBreakdownCharts } from '../components/TopBreakdownCharts';
 import { TrafficAreaChart } from '../components/TrafficAreaChart';
 import { UsageBreakdownTable } from '../components/UsageBreakdownTable';
 import { ActivityHeatmap } from '../components/UsageChartsBits';
+import { VpnRotationPanel } from '../components/VpnRotationPanel';
 import type { UsagePeriod, UsageStatsPayload } from '../types';
 import { bucketTimestampsByDowHour, formatCount, getCsrfToken } from '../utils/format';
 
-type TabKey = 'overview' | 'stream' | 'breakdown' | 'errors';
+type TabKey = 'overview' | 'stream' | 'breakdown' | 'rotation' | 'errors';
 
 const TABS: { value: TabKey; label: string }[] = [
     { value: 'overview', label: 'Overview' },
     { value: 'stream', label: 'Live Stream' },
     { value: 'breakdown', label: 'By Key & Host' },
+    { value: 'rotation', label: 'Rotation' },
     { value: 'errors', label: 'Errors' },
 ];
 
@@ -75,7 +77,7 @@ export default function RelayDashboardPage({ props }: CustomPageProps<DashboardP
         return () => clearInterval(timer);
     }, [live, period, fetchStats]);
 
-    const handleRotateVpn = async () => {
+    const handleRotateVpn = async (reason?: string) => {
         if (rotating) return;
         setRotating(true);
         setNotice(null);
@@ -89,9 +91,17 @@ export default function RelayDashboardPage({ props }: CustomPageProps<DashboardP
                     'Content-Type': 'application/json',
                     ...(xsrf ? { 'X-XSRF-TOKEN': xsrf } : {}),
                 },
+                body: JSON.stringify(reason ? { reason } : {}),
             });
-            const data = (await res.json()) as { ok: boolean; message: string };
+            const data = (await res.json()) as {
+                ok: boolean;
+                message: string;
+                watchdog?: UsageStatsPayload['watchdog'];
+            };
             setNotice({ ok: data.ok, text: data.message });
+            if (data.watchdog) {
+                setStats((prev) => (prev ? { ...prev, watchdog: data.watchdog ?? prev.watchdog } : prev));
+            }
             void fetchStats(period, false);
         } catch (err) {
             setNotice({ ok: false, text: err instanceof Error ? err.message : 'Rotation request failed' });
@@ -223,6 +233,15 @@ export default function RelayDashboardPage({ props }: CustomPageProps<DashboardP
                     {tab === 'stream' && <LiveRequestStream requests={stats.recentRequests} height={540} />}
 
                     {tab === 'breakdown' && <UsageBreakdownTable byKey={stats.byKey} byHost={stats.byHost} />}
+
+                    {tab === 'rotation' && (
+                        <VpnRotationPanel
+                            totals={stats.totals}
+                            watchdog={stats.watchdog}
+                            rotating={rotating}
+                            onRotate={handleRotateVpn}
+                        />
+                    )}
 
                     {tab === 'errors' && (
                         <div className="flex min-w-0 flex-col gap-3 rounded-[14px] border border-border-subtle bg-surface p-4">

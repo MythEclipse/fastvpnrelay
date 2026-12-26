@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 212 36" shape-rendering="crispEdges">
+  <!-- Pixel shield icon -->
+  <g transform="translate(2,2) scale(2)">
+    <rect width="16" height="16" rx="2" fill="#1A1A1A"/>
+    <path fill="#E56A4A" d="M3 2h10v1h1v6h-1v2h-1v1h-1v1h-1v1H6v-1H5v-1H4v-1H3V9H2V3h1z"/>
+    <path fill="#CC5236" d="M8 2h5v1h1v6h-1v2h-1v1h-1v1h-1v1H8z"/>
+    <rect x="3" y="3" width="1" height="5" fill="#F4B59C"/>
+    <rect x="4" y="2" width="4" height="1" fill="#F4B59C"/>
+    <path fill="#FFF4EE" d="M8 4h2v1H9v2h2v1h-1v1H9v1H8v1H7v1H6v-2h1V9H5V8h1V7h1V5h1z"/>
+  </g>
+  <!-- Wordmark -->
+  <text x="44" y="24" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="18" font-weight="800" letter-spacing="1.5" fill="#18181B">FASTVPN</text>
+  <rect x="137" y="10" width="66" height="18" rx="3" fill="#E56A4A" fill-opacity="0.14"/>
+  <rect x="137" y="10" width="66" height="2" fill="#E56A4A"/>
+  <text x="145" y="23" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="12" font-weight="800" letter-spacing="1.5" fill="#CC5236">RELAY</text>
+</svg>

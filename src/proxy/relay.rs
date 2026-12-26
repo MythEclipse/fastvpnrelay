@@ -454,45 +454,45 @@ impl Relay {
         };
 
         let authority = ip_authority(ip, target.port);
-        let upstream = match self.dial_upstream().await {
-            Ok(u) => u,
-            Err(err) => {
-                Metrics::inc(&self.metrics.upstream_errors);
-                tracing::warn!(%peer, key = %auth.key_name(), host = %target.host, error = %err, "upstream dial failed");
-                self.log_usage(&auth, &method, &target, Some("upstream_dial_failed"), 0, 0)
-                    .await;
-                self.maybe_rotate(err.to_string()).await;
-                let _ = write_simple(client, 502, "Bad Gateway").await;
-                return Ok(());
-            }
-        };
+        // Wait briefly if a VPN exit rotation is currently in flight so new
+        // tunnels land smoothly on the fresh exit IP instead of failing 502.
+        self.rotator.wait_if_rotating().await;
 
-        // After this point we own the upstream connection.
-        let mut upstream = upstream;
-        let connect_head = self.upstream_connect_head(&authority);
-        if let Err(err) = upstream.write_all(connect_head.as_bytes()).await {
-            Metrics::inc(&self.metrics.upstream_errors);
-            tracing::warn!(%peer, error = %err, "upstream CONNECT write failed");
-            self.maybe_rotate(err.to_string()).await;
-            let _ = write_simple(client, 502, "Bad Gateway").await;
-            return Ok(());
-        }
-        let resp = match read_head(&mut upstream, 8192).await {
-            Ok(r) => r,
-            Err(err) => {
-                Metrics::inc(&self.metrics.upstream_errors);
-                tracing::warn!(%peer, error = %err, "upstream CONNECT response failed");
-                self.maybe_rotate(err.to_string()).await;
-                let _ = write_simple(client, 502, "Bad Gateway").await;
-                return Ok(());
+        let (mut upstream, resp_bytes, resp_end, status) = match self.connect_upstream_tunnel(&authority).await {
+            Ok((u, bytes, end, code)) if code == 200 => (u, bytes, end, code),
+            Ok((_u, _bytes, _end, code)) if code == 502 || code == 503 => {
+                self.rotator.wait_if_rotating().await;
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                match self.connect_upstream_tunnel(&authority).await {
+                    Ok(res) => res,
+                    Err(err) => {
+                        Metrics::inc(&self.metrics.upstream_errors);
+                        tracing::warn!(%peer, key = %auth.key_name(), host = %target.host, error = %err, "upstream retry failed");
+                        self.log_usage(&auth, &method, &target, Some("upstream_dial_failed"), 0, 0)
+                            .await;
+                        self.maybe_rotate(err.to_string()).await;
+                        let _ = write_simple(client, 502, "Bad Gateway").await;
+                        return Ok(());
+                    }
+                }
             }
-        };
-        let (resp_bytes, resp_end) = resp;
-        let mut resp_hdrs = [httparse::EMPTY_HEADER; 64];
-        let mut response = httparse::Response::new(&mut resp_hdrs);
-        let status = match response.parse(&resp_bytes[..resp_end]) {
-            Ok(httparse::Status::Complete(_)) => response.code.unwrap_or(502),
-            _ => 502,
+            Ok(res) => res,
+            Err(_first_err) => {
+                self.rotator.wait_if_rotating().await;
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                match self.connect_upstream_tunnel(&authority).await {
+                    Ok(res) => res,
+                    Err(err) => {
+                        Metrics::inc(&self.metrics.upstream_errors);
+                        tracing::warn!(%peer, key = %auth.key_name(), host = %target.host, error = %err, "upstream dial failed");
+                        self.log_usage(&auth, &method, &target, Some("upstream_dial_failed"), 0, 0)
+                            .await;
+                        self.maybe_rotate(err.to_string()).await;
+                        let _ = write_simple(client, 502, "Bad Gateway").await;
+                        return Ok(());
+                    }
+                }
+            }
         };
         if status != 200 {
             Metrics::inc(&self.metrics.upstream_errors);
@@ -586,6 +586,20 @@ impl Relay {
             bytes_out,
         })
         .await;
+    }
+
+    async fn connect_upstream_tunnel(&self, authority: &str) -> Result<(TcpStream, Vec<u8>, usize, u16)> {
+        let mut upstream = self.dial_upstream().await?;
+        let connect_head = self.upstream_connect_head(authority);
+        upstream.write_all(connect_head.as_bytes()).await?;
+        let (resp_bytes, resp_end) = read_head(&mut upstream, 8192).await?;
+        let mut resp_hdrs = [httparse::EMPTY_HEADER; 64];
+        let mut response = httparse::Response::new(&mut resp_hdrs);
+        let status = match response.parse(&resp_bytes[..resp_end]) {
+            Ok(httparse::Status::Complete(_)) => response.code.unwrap_or(502),
+            _ => 502,
+        };
+        Ok((upstream, resp_bytes, resp_end, status))
     }
 
     async fn dial_upstream(&self) -> Result<TcpStream> {

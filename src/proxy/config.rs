@@ -156,7 +156,7 @@ impl Config {
                 12,
             )?,
             auto_rotate: env_bool("FASTVPNRELAY_AUTO_ROTATE", file.auto_rotate, false)?,
-            rotate_cooldown_secs: env_num("FASTVPNRELAY_ROTATE_COOLDOWN_SECS", file.rotate_cooldown_secs, 20)?,
+            rotate_cooldown_secs: env_num("FASTVPNRELAY_ROTATE_COOLDOWN_SECS", file.rotate_cooldown_secs, 5)?,
             allowed_ports: file.allowed_ports,
             blocked_ports: file
                 .blocked_ports

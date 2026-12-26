@@ -106,6 +106,30 @@ export HTTPS_PROXY="https://relay:${RELAY_TOKEN}@relay.asepharyana.my.id:18443"
 export ALL_PROXY=$HTTPS_PROXY
 ```
 
+### VPN Rotation API (public when `public_no_auth = true`, rate-limited)
+
+Public `POST /api/rotate` is rate-limited to **1 req / 5s globally** and
+**12 req / min per IP** (`429 Too Many Requests` with `Retry-After`).
+Public `GET /api/vpn` is limited to **30 req / min per IP**. Authenticated
+requests with a valid relay token bypass the public rate limit (still
+respecting `rotate_cooldown_secs`).
+
+```bash
+# Check current VPN exit profile and IP (no key required)
+curl -s https://relay.asepharyana.my.id/api/vpn
+
+# Trigger VPN exit rotation (respects rotate_cooldown_secs)
+curl -s -X POST https://relay.asepharyana.my.id/api/rotate \
+  -H "Content-Type: application/json" \
+  -d '{"reason":"rate_limit_429"}'
+
+# Optional: pass a valid relay token (invalid/revoked tokens still return 401)
+curl -s -X POST https://relay.asepharyana.my.id/api/rotate \
+  -H "Authorization: Bearer $RELAY_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"reason":"rate_limit_429"}'
+```
+
 Basic (`Proxy-Authorization: Basic <base64>`) and Bearer
 (`Proxy-Authorization: Bearer <token>`) are both accepted. For plain HTTP
 requests through the proxy, clients may also send `Authorization: Bearer`.

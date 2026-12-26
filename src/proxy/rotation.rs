@@ -39,19 +39,52 @@ impl Rotator {
         }
     }
 
+    pub fn cooldown_secs(&self) -> u64 {
+        self.cooldown.as_secs()
+    }
+
+    pub fn auto_rotate_enabled(&self) -> bool {
+        self.enabled
+    }
+
     pub async fn status(&self) -> Result<Value> {
         loopback_get(&self.status_url).await
     }
 
-    /// Trigger a rotation, respecting cooldown and deduplicating concurrent callers.
+    /// Wait briefly if a VPN exit rotation is currently in flight so new proxy
+    /// requests land on the fresh tunnel instead of failing with 502.
+    pub async fn wait_if_rotating(&self) {
+        let rx = {
+            let state = self.state.lock().await;
+            state.inflight.as_ref().map(|(_, rx)| rx.clone())
+        };
+        if let Some(mut rx) = rx {
+            let _ = tokio::time::timeout(Duration::from_secs(15), async {
+                while !*rx.borrow() {
+                    if rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            })
+            .await;
+        }
+    }
+
+    /// Trigger a rotation, respecting `auto_rotate` unless `force` is true.
     /// Returns true if this caller initiated the rotation.
     pub async fn rotate(&self, reason: &str, force: bool) -> Result<bool> {
         if !self.enabled && !force {
             return Ok(false);
         }
+        self.rotate_manual(reason, force).await
+    }
+
+    /// Trigger an explicit manual rotation regardless of `auto_rotate`.
+    /// Still respects cooldown unless `bypass_cooldown` is true, and deduplicates concurrent callers.
+    pub async fn rotate_manual(&self, reason: &str, bypass_cooldown: bool) -> Result<bool> {
         let (waiter, leader) = {
             let mut state = self.state.lock().await;
-            if !force
+            if !bypass_cooldown
                 && let Some(at) = state.last_rotated
                 && at.elapsed() < self.cooldown
             {
@@ -191,5 +224,18 @@ mod tests {
         assert!(validate_loopback_url("http://127.0.0.1:18889/rotate").is_ok());
         assert!(validate_loopback_url("http://169.254.169.254/latest/").is_err());
         assert!(validate_loopback_url("https://127.0.0.1:18889/rotate").is_err());
+    }
+
+    #[tokio::test]
+    async fn wait_if_rotating_returns_immediately_when_idle() {
+        let rotator = Rotator::new(
+            "http://127.0.0.1:18889/rotate".into(),
+            "http://127.0.0.1:18889/status".into(),
+            false,
+            5,
+        );
+        tokio::time::timeout(Duration::from_millis(200), rotator.wait_if_rotating())
+            .await
+            .expect("wait_if_rotating should return immediately when idle");
     }
 }

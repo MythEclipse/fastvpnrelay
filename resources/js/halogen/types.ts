@@ -16,6 +16,8 @@ export interface UsageTotals {
     activeKeys: number;
     publicNoAuth: boolean;
     publicBandwidthBps: number;
+    cooldownSecs?: number;
+    autoRotate?: boolean;
 }
 
 export interface UsageTrends {
@@ -76,11 +78,26 @@ export interface RecentRequestRow {
     createdAt: string;
 }
 
+export interface WatchdogRotationEntry {
+    ts: string;
+    reason?: string;
+    old_profile?: string;
+    new_profile?: string;
+    old_ip?: string;
+    new_ip?: string;
+}
+
 export interface WatchdogStatus {
     ok?: boolean;
+    profile?: string;
     ip?: string;
     exit_ip?: string;
+    host_ip?: string;
     country?: string;
+    healthy?: boolean;
+    last_rotate_at?: number;
+    proxy_failures?: number;
+    rotations?: WatchdogRotationEntry[];
     status?: string;
     [key: string]: unknown;
 }

@@ -30,12 +30,12 @@ jobs:
 
             - name: Package artifact
               run: |
-                  mkdir -p dist/public
+                  mkdir -p dist
                   install -m 0755 target/release/fastvpnrelay dist/fastvpnrelay
                   cp deploy/fastvpnrelay.service dist/fastvpnrelay.service
                   cp config/fastvpnrelay.toml dist/fastvpnrelay.toml
                   cp -r resources dist/resources
-                  cp -r public/build dist/public/build
+                  cp -r public dist/public
                   tar -czf dist/fastvpnrelay-linux-amd64.tar.gz -C dist \
                     fastvpnrelay fastvpnrelay.service fastvpnrelay.toml resources public
 

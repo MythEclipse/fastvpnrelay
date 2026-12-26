@@ -30,9 +30,8 @@ install -m 0755 "$ARTIFACT_DIR/fastvpnrelay" "$NEW/fastvpnrelay"
 if [[ -d "$ARTIFACT_DIR/resources" ]]; then
     cp -r "$ARTIFACT_DIR/resources" "$NEW/resources"
 fi
-if [[ -d "$ARTIFACT_DIR/public/build" ]]; then
-    mkdir -p "$NEW/public"
-    cp -r "$ARTIFACT_DIR/public/build" "$NEW/public/build"
+if [[ -d "$ARTIFACT_DIR/public" ]]; then
+    cp -r "$ARTIFACT_DIR/public" "$NEW/public"
 fi
 if [[ -f "$ARTIFACT_DIR/fastvpnrelay.service" ]]; then
     install -m 0644 "$ARTIFACT_DIR/fastvpnrelay.service" /etc/systemd/system/fastvpnrelay.service

@@ -98,6 +98,12 @@
     --color-info: var(--color-info);
 }
 
+.pixel-art,
+[data-halogen-brand] img,
+[data-halogen-sidebar] header img {
+    image-rendering: pixelated;
+}
+
 .custom-scrollbar::-webkit-scrollbar {
     width: 6px;
     height: 6px;
