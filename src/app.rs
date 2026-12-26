@@ -27,6 +27,11 @@ pub fn configure() -> ApplicationBuilder {
                 .health("/up");
         })
         .with_middleware(|middleware, _| {
+            // The TLS listener in src/proxy/serve.rs terminates HTTPS in-process,
+            // strips every client-supplied Forwarded/X-Forwarded-* header and sets
+            // X-Forwarded-Proto: https itself. Trust those headers so generated
+            // URLs (Halogen assets, redirects) are https:// instead of http://.
+            middleware.trust_proxies(["*"]);
             middleware.web(|web| {
                 web.append(inertia::middleware(HandleInertiaRequests))
                     .append(example_middleware);

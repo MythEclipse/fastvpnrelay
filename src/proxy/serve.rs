@@ -136,6 +136,25 @@ async fn handle_tls_connection(
 
     let service = (*router).clone().map_request(move |mut req: hyper::Request<Incoming>| {
         req.extensions_mut().insert(ConnectInfo(peer));
+        // This listener terminates TLS itself, so Laravel would otherwise build
+        // every URL as http://. Drop any forwarded headers the client sent and
+        // state the scheme here; the app trusts forwarded headers from its own
+        // peer (see trust_proxies in src/app.rs).
+        let headers = req.headers_mut();
+        for name in [
+            "forwarded",
+            "x-forwarded-for",
+            "x-forwarded-host",
+            "x-forwarded-port",
+            "x-forwarded-prefix",
+            "x-forwarded-proto",
+        ] {
+            headers.remove(name);
+        }
+        headers.insert(
+            axum::http::header::HeaderName::from_static("x-forwarded-proto"),
+            axum::http::HeaderValue::from_static("https"),
+        );
         req.map(axum::body::Body::new)
     });
     let io = PrefixedIo {

@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The Halogen panel generates `https://` asset URLs behind the TLS listener.** The in-process TLS terminator in `src/proxy/serve.rs` now strips every client-supplied `Forwarded`/`X-Forwarded-*` header and sets `X-Forwarded-Proto: https` itself, and `src/app.rs` trusts those forwarded headers (`trust_proxies(["*"])`), so panel assets and redirects are no longer rendered as `http://` (which browsers blocked as mixed content and left the login form dead). Covered by `tests/halogen_panel.rs::panel_assets_follow_the_https_scheme`.
 - **The relay now stays alive in production.** `Relay::run` awaits a pending future after spawning its listeners so the systemd service does not exit immediately after startup; deploy uses an atomic symlink swap and safe rollback, and the forced command parses `SSH_ORIGINAL_COMMAND` and extracts the artifact tarball.
 - **IPv6-first DNS answers no longer break upstream CONNECT.** Target resolution prefers the IPv4 address when available, because the OpenVPN/Gluetun egress is IPv4-only and rejected IPv6 literals with HTTP 503; covered by a unit test.
 - **Watchdog status JSON is read in full.** Loopback responses are read to EOF (capped at 1 MiB) instead of stopping at the first TCP segment, so `/status` reports the real watchdog state rather than `null`.
