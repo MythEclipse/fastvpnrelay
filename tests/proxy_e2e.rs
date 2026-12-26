@@ -2,11 +2,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use app::proxy::auth::{KeyStore, RateConfig, create_key, revoke_key};
+use app::proxy::config::Config;
+use app::proxy::relay::{Relay, bind};
+use app::proxy::rotation::Rotator;
 use base64::Engine as _;
-use fastvpnrelay::auth::{KeyStore, RateConfig, create_key, revoke_key};
-use fastvpnrelay::config::Config;
-use fastvpnrelay::relay::{Relay, bind};
-use fastvpnrelay::rotation::Rotator;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -83,9 +83,7 @@ async fn spawn_fake_upstream() -> std::net::SocketAddr {
                         .await;
                     return;
                 };
-                let _ = client
-                    .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
-                    .await;
+                let _ = client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await;
                 let _ = upstream.write_all(&buf[head_end..]).await;
                 let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
             });
@@ -170,12 +168,7 @@ async fn start_relay(cfg: Config, rpm: Option<u32>) -> (std::net::SocketAddr, St
         },
     )
     .unwrap();
-    let rotator = Arc::new(Rotator::new(
-        cfg.rotate_url.clone(),
-        cfg.status_url.clone(),
-        false,
-        20,
-    ));
+    let rotator = Arc::new(Rotator::new(cfg.rotate_url.clone(), cfg.status_url.clone(), false, 20));
     let relay = Relay::new(cfg, keys, rotator);
     let listener = bind(&"127.0.0.1:0".parse().unwrap()).await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -196,11 +189,8 @@ async fn send_and_read(addr: std::net::SocketAddr, req: &str) -> String {
 async fn connect_requires_auth_and_tunnels_raw_bytes() {
     let upstream = spawn_fake_upstream().await;
     let echo = spawn_echo_server().await;
-    let (relay_addr, token, _relay) = start_relay(
-        test_config(upstream, &temp_dir("t1").join("tokens.json"), true),
-        None,
-    )
-    .await;
+    let (relay_addr, token, _relay) =
+        start_relay(test_config(upstream, &temp_dir("t1").join("tokens.json"), true), None).await;
 
     let no_auth = send_and_read(
         relay_addr,
@@ -225,10 +215,7 @@ async fn connect_requires_auth_and_tunnels_raw_bytes() {
     let mut head = [0u8; 128];
     let n = s.read(&mut head).await.unwrap();
     let head = String::from_utf8_lossy(&head[..n]).to_string();
-    assert!(
-        head.starts_with("HTTP/1.1 200 Connection established"),
-        "got {head}"
-    );
+    assert!(head.starts_with("HTTP/1.1 200 Connection established"), "got {head}");
     s.write_all(b"hello tunnel").await.unwrap();
     let mut reply = [0u8; 64];
     let n = s.read(&mut reply).await.unwrap();
@@ -239,11 +226,8 @@ async fn connect_requires_auth_and_tunnels_raw_bytes() {
 async fn absolute_uri_http_is_rewritten_and_proxy_headers_stripped() {
     let upstream = spawn_fake_upstream().await;
     let http = spawn_http_server().await;
-    let (relay_addr, token, _relay) = start_relay(
-        test_config(upstream, &temp_dir("t2").join("tokens.json"), true),
-        None,
-    )
-    .await;
+    let (relay_addr, token, _relay) =
+        start_relay(test_config(upstream, &temp_dir("t2").join("tokens.json"), true), None).await;
 
     let req = format!(
         "GET http://127.0.0.1:{}/hello?q=1 HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nProxy-Authorization: Bearer {token}\r\nProxy-Connection: keep-alive\r\nConnection: close\r\n\r\n",
@@ -252,10 +236,7 @@ async fn absolute_uri_http_is_rewritten_and_proxy_headers_stripped() {
     );
     let resp = send_and_read(relay_addr, &req).await;
     assert!(resp.contains("HTTP/1.1 200 OK"), "got {resp}");
-    assert!(
-        resp.contains("request_line=GET /hello?q=1 HTTP/1.1"),
-        "got {resp}"
-    );
+    assert!(resp.contains("request_line=GET /hello?q=1 HTTP/1.1"), "got {resp}");
     assert!(resp.contains("has_proxy_auth=false"), "got {resp}");
     assert!(!resp.contains(&token), "token leaked to origin: {resp}");
 }
@@ -264,11 +245,8 @@ async fn absolute_uri_http_is_rewritten_and_proxy_headers_stripped() {
 async fn private_targets_are_blocked_by_default() {
     let upstream = spawn_fake_upstream().await;
     let echo = spawn_echo_server().await;
-    let (relay_addr, token, _relay) = start_relay(
-        test_config(upstream, &temp_dir("t3").join("tokens.json"), false),
-        None,
-    )
-    .await;
+    let (relay_addr, token, _relay) =
+        start_relay(test_config(upstream, &temp_dir("t3").join("tokens.json"), false), None).await;
 
     let req = format!(
         "CONNECT 127.0.0.1:{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nProxy-Authorization: Bearer {token}\r\n\r\n",
@@ -296,12 +274,7 @@ async fn rate_limit_and_hot_revocation() {
             },
         )
         .unwrap();
-        let rotator = Arc::new(Rotator::new(
-            cfg.rotate_url.clone(),
-            cfg.status_url.clone(),
-            false,
-            20,
-        ));
+        let rotator = Arc::new(Rotator::new(cfg.rotate_url.clone(), cfg.status_url.clone(), false, 20));
         let relay = Relay::new(cfg, keys, rotator);
         let listener = bind(&"127.0.0.1:0".parse().unwrap()).await.unwrap();
         let addr = listener.local_addr().unwrap();

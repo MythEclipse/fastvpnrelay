@@ -6,12 +6,15 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=root
+WorkingDirectory=/opt/fastvpnrelay/current
+EnvironmentFile=/etc/fastvpnrelay/app.env
+Environment=RUST_LOG=fastvpnrelay=info
 ExecStart=/opt/fastvpnrelay/current/fastvpnrelay serve --config /etc/fastvpnrelay/config.toml
 Restart=on-failure
 RestartSec=3
 TimeoutStopSec=30
 LimitNOFILE=65536
-Environment=RUST_LOG=fastvpnrelay=info
+ReadWritePaths=/var/lib/fastvpnrelay /etc/fastvpnrelay
 
 NoNewPrivileges=true
 ProtectSystem=strict

@@ -16,10 +16,11 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, RwLock, Semaphore};
 use tokio_rustls::TlsAcceptor;
 
-use crate::auth::{AuthError, KeyStore, extract_token};
-use crate::config::Config;
-use crate::policy::{PolicyError, Target, ip_authority};
-use crate::rotation::Rotator;
+use crate::proxy::auth::{AuthError, KeyStore, extract_token};
+use crate::proxy::config::Config;
+use crate::proxy::db_sync::{self, UsageRecord};
+use crate::proxy::policy::{PolicyError, Target, ip_authority};
+use crate::proxy::rotation::Rotator;
 
 const COPY_BUF: usize = 65_536;
 
@@ -81,12 +82,8 @@ impl TlsState {
     }
 
     pub async fn current(&self) -> Result<Option<Arc<rustls::ServerConfig>>> {
-        let cert_mtime = std::fs::metadata(&self.cert_path)
-            .and_then(|m| m.modified())
-            .ok();
-        let key_mtime = std::fs::metadata(&self.key_path)
-            .and_then(|m| m.modified())
-            .ok();
+        let cert_mtime = std::fs::metadata(&self.cert_path).and_then(|m| m.modified()).ok();
+        let key_mtime = std::fs::metadata(&self.key_path).and_then(|m| m.modified()).ok();
         let mut last = self.mtimes.lock().await;
         if let (Some(c), Some(k)) = (cert_mtime, key_mtime) {
             if *last == Some((c, k)) {
@@ -107,8 +104,7 @@ impl TlsState {
 fn load_server_config(cert_path: &Path, key_path: &Path) -> Result<Arc<rustls::ServerConfig>> {
     let certs = {
         let mut f = BufReader::new(
-            std::fs::File::open(cert_path)
-                .with_context(|| format!("opening cert {}", cert_path.display()))?,
+            std::fs::File::open(cert_path).with_context(|| format!("opening cert {}", cert_path.display()))?,
         );
         rustls_pemfile::certs(&mut f)
             .collect::<std::result::Result<Vec<_>, _>>()
@@ -119,20 +115,17 @@ fn load_server_config(cert_path: &Path, key_path: &Path) -> Result<Arc<rustls::S
     }
     let key = {
         let mut f = BufReader::new(
-            std::fs::File::open(key_path)
-                .with_context(|| format!("opening key {}", key_path.display()))?,
+            std::fs::File::open(key_path).with_context(|| format!("opening key {}", key_path.display()))?,
         );
         rustls_pemfile::private_key(&mut f)
             .context("parsing private key PEM")?
             .context("no private key found in key PEM")?
     };
-    let cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()?
-    .with_no_client_auth()
-    .with_single_cert(certs, key)
-    .context("building rustls server config")?;
+    let cfg = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .context("building rustls server config")?;
     Ok(Arc::new(cfg))
 }
 
@@ -156,6 +149,10 @@ impl Relay {
             metrics: Arc::new(Metrics::default()),
             tls,
         })
+    }
+
+    pub async fn tls_config(&self) -> Result<Option<Arc<rustls::ServerConfig>>> {
+        self.tls.current().await
     }
 
     pub async fn run(self: &Arc<Self>) -> Result<()> {
@@ -188,12 +185,7 @@ impl Relay {
                             let acceptor = TlsAcceptor::from(cfg);
                             let relay = Arc::clone(&relay);
                             tokio::spawn(async move {
-                                match tokio::time::timeout(
-                                    Duration::from_secs(15),
-                                    acceptor.accept(stream),
-                                )
-                                .await
-                                {
+                                match tokio::time::timeout(Duration::from_secs(15), acceptor.accept(stream)).await {
                                     Ok(Ok(tls_stream)) => {
                                         relay.handle(tls_stream, peer, true).await;
                                     }
@@ -223,7 +215,7 @@ impl Relay {
             let listener = bind(&self.cfg.admin_listen).await?;
             tracing::info!(addr = %self.cfg.admin_listen, "admin listener");
             let relay = Arc::clone(self);
-            tokio::spawn(async move { crate::admin::serve(listener, relay).await });
+            tokio::spawn(async move { crate::proxy::admin::serve(listener, relay).await });
         }
         // Keep the service alive in production; listeners run in background tasks.
         std::future::pending::<Result<()>>().await
@@ -252,7 +244,7 @@ impl Relay {
 
         let result = tokio::time::timeout(
             Duration::from_secs(self.cfg.connect_timeout_secs),
-            self.handle_inner(&mut client, peer, is_tls),
+            self.handle_inner(&mut client, peer, is_tls, None),
         )
         .await;
         match result {
@@ -262,19 +254,48 @@ impl Relay {
         }
     }
 
-    async fn handle_inner<S>(&self, client: &mut S, peer: SocketAddr, _is_tls: bool) -> Result<()>
+    /// Handle a proxy request whose HTTP head was already read by the caller
+    /// (used to dispatch between proxy traffic and the Halogen/Laravel app on
+    /// the same TLS port).
+    pub async fn handle_pre<S>(
+        self: Arc<Self>,
+        client: &mut S,
+        peer: SocketAddr,
+        is_tls: bool,
+        head: (Vec<u8>, usize),
+    ) -> Result<()>
     where
         S: AsyncReadExt + AsyncWriteExt + Unpin + Send,
     {
-        let head = match read_head(client, self.cfg.max_header_bytes).await {
-            Ok(h) => h,
-            Err(err) => {
-                tracing::debug!(%peer, error = %err, "bad request head");
-                let _ = write_simple(client, 400, "Bad Request").await;
-                return Ok(());
-            }
+        let _ = tokio::time::timeout(
+            Duration::from_secs(self.cfg.connect_timeout_secs),
+            self.handle_inner(client, peer, is_tls, Some(head)),
+        )
+        .await;
+        Ok(())
+    }
+
+    async fn handle_inner<S>(
+        &self,
+        client: &mut S,
+        peer: SocketAddr,
+        _is_tls: bool,
+        pre_read: Option<(Vec<u8>, usize)>,
+    ) -> Result<()>
+    where
+        S: AsyncReadExt + AsyncWriteExt + Unpin + Send,
+    {
+        let (bytes, head_end) = match pre_read {
+            Some(head) => head,
+            None => match read_head(client, self.cfg.max_header_bytes).await {
+                Ok(h) => h,
+                Err(err) => {
+                    tracing::debug!(%peer, error = %err, "bad request head");
+                    let _ = write_simple(client, 400, "Bad Request").await;
+                    return Ok(());
+                }
+            },
         };
-        let (bytes, head_end) = head;
         let mut headers = [httparse::EMPTY_HEADER; 96];
         let mut req = httparse::Request::new(&mut headers);
         let parsed = req
@@ -305,8 +326,7 @@ impl Relay {
             Err(AuthError::RateLimited { retry_after_secs }) => {
                 Metrics::inc(&self.metrics.denied_rate);
                 tracing::info!(%peer, key = %auth_key_label(&token), "rate limited API key");
-                let _ = write_simple_with_retry(client, 429, "Too Many Requests", retry_after_secs)
-                    .await;
+                let _ = write_simple_with_retry(client, 429, "Too Many Requests", retry_after_secs).await;
                 return Ok(());
             }
         };
@@ -316,6 +336,18 @@ impl Relay {
             Err(err) => {
                 Metrics::inc(&self.metrics.denied_policy);
                 tracing::debug!(%peer, error = %err, "invalid target");
+                self.log_usage(
+                    &auth,
+                    &method,
+                    &Target {
+                        host: path.clone(),
+                        port: 0,
+                    },
+                    Some("invalid_target"),
+                    0,
+                    0,
+                )
+                .await;
                 let _ = write_simple(client, 403, "Forbidden").await;
                 return Ok(());
             }
@@ -325,11 +357,15 @@ impl Relay {
             Err(PolicyError::BlockedPort) | Err(PolicyError::BlockedAddress) => {
                 Metrics::inc(&self.metrics.denied_policy);
                 tracing::info!(%peer, key = %auth.name, host = %target.host, port = target.port, "blocked destination");
+                self.log_usage(&auth, &method, &target, Some("blocked_destination"), 0, 0)
+                    .await;
                 let _ = write_simple(client, 403, "Forbidden").await;
                 return Ok(());
             }
             Err(PolicyError::ResolveFailed) => {
                 Metrics::inc(&self.metrics.denied_policy);
+                self.log_usage(&auth, &method, &target, Some("resolve_failed"), 0, 0)
+                    .await;
                 let _ = write_simple(client, 502, "Bad Gateway").await;
                 return Ok(());
             }
@@ -341,6 +377,8 @@ impl Relay {
             Err(err) => {
                 Metrics::inc(&self.metrics.upstream_errors);
                 tracing::warn!(%peer, key = %auth.name, host = %target.host, error = %err, "upstream dial failed");
+                self.log_usage(&auth, &method, &target, Some("upstream_dial_failed"), 0, 0)
+                    .await;
                 self.maybe_rotate(err.to_string()).await;
                 let _ = write_simple(client, 502, "Bad Gateway").await;
                 return Ok(());
@@ -377,12 +415,12 @@ impl Relay {
         if status != 200 {
             Metrics::inc(&self.metrics.upstream_errors);
             tracing::warn!(%peer, key = %auth.name, host = %target.host, status, "upstream CONNECT rejected");
+            self.log_usage(&auth, &method, &target, Some("upstream_rejected"), 0, 0)
+                .await;
             if status == 429 || status >= 500 || status == 407 {
-                self.maybe_rotate(format!("upstream_connect_{status}"))
-                    .await;
+                self.maybe_rotate(format!("upstream_connect_{status}")).await;
             }
-            let _ =
-                write_simple(client, if status == 429 { 429 } else { 502 }, "Bad Gateway").await;
+            let _ = write_simple(client, if status == 429 { 429 } else { 502 }, "Bad Gateway").await;
             return Ok(());
         }
 
@@ -401,9 +439,7 @@ impl Relay {
         let client_leftover = bytes[head_end..].to_vec();
         let upstream_leftover = resp_bytes[resp_end..].to_vec();
         if is_connect {
-            client
-                .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
-                .await?;
+            client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await?;
         } else {
             // Origin-form request over the established tunnel.
             let origin_path = origin_form(&path);
@@ -411,21 +447,58 @@ impl Relay {
             upstream.write_all(rewritten.as_bytes()).await?;
             upstream.write_all(&client_leftover).await?;
         }
-        let client_leftover = if is_connect {
-            client_leftover
-        } else {
-            Vec::new()
-        };
+        let client_leftover = if is_connect { client_leftover } else { Vec::new() };
 
         let (cr, cw) = tokio::io::split(&mut *client);
         let (ur, uw) = tokio::io::split(&mut upstream);
         let m_in = Arc::clone(&self.metrics);
         let m_out = Arc::clone(&self.metrics);
 
+        let bytes_before = (
+            self.metrics.bytes_in.load(Ordering::Relaxed),
+            self.metrics.bytes_out.load(Ordering::Relaxed),
+        );
         let up = pump(client_leftover, cr, uw, m_in, false);
         let down = pump(upstream_leftover, ur, cw, m_out, true);
         let _ = tokio::join!(up, down);
+        self.log_usage(
+            &auth,
+            &method,
+            &target,
+            None,
+            self.metrics
+                .bytes_in
+                .load(Ordering::Relaxed)
+                .saturating_sub(bytes_before.0),
+            self.metrics
+                .bytes_out
+                .load(Ordering::Relaxed)
+                .saturating_sub(bytes_before.1),
+        )
+        .await;
         Ok(())
+    }
+
+    async fn log_usage(
+        &self,
+        auth: &crate::proxy::auth::Authorized,
+        method: &str,
+        target: &Target,
+        reason: Option<&str>,
+        bytes_in: u64,
+        bytes_out: u64,
+    ) {
+        db_sync::record_usage_if_context(UsageRecord {
+            key_name: &auth.name,
+            method,
+            host: &target.host,
+            port: target.port,
+            allowed: reason.is_none(),
+            reason,
+            bytes_in,
+            bytes_out,
+        })
+        .await;
     }
 
     async fn dial_upstream(&self) -> Result<TcpStream> {
@@ -444,7 +517,9 @@ impl Relay {
         let mut head = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
         if let Some((user, pass)) = &self.cfg.upstream_auth {
             let token = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
-            head.push_str(&format!("Proxy-Authorization: Basic {token}\r\n"));
+            head.push_str("Proxy-Authorization: Basic ");
+            head.push_str(&token);
+            head.push_str("\r\n");
         }
         head.push_str("\r\n");
         head
@@ -478,10 +553,7 @@ fn auth_key_label(token: &str) -> String {
 
 /// Read raw bytes up to and including `\r\n\r\n` from a stream without
 /// buffering beyond the returned vector (so leftover body bytes are preserved).
-async fn read_head<S: AsyncReadExt + Unpin>(
-    stream: &mut S,
-    max_bytes: usize,
-) -> Result<(Vec<u8>, usize)> {
+pub(crate) async fn read_head<S: AsyncReadExt + Unpin>(stream: &mut S, max_bytes: usize) -> Result<(Vec<u8>, usize)> {
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 4096];
     loop {
@@ -588,11 +660,7 @@ where
     }
 }
 
-async fn write_simple<S: AsyncWriteExt + Unpin>(
-    stream: &mut S,
-    code: u16,
-    reason: &str,
-) -> Result<()> {
+async fn write_simple<S: AsyncWriteExt + Unpin>(stream: &mut S, code: u16, reason: &str) -> Result<()> {
     write_simple_with_retry(stream, code, reason, 0).await
 }
 

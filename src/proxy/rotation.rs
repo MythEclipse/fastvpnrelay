@@ -106,13 +106,10 @@ fn validate_loopback_url(url: &str) -> Result<(String, String)> {
 
 async fn loopback_get(url: &str) -> Result<Value> {
     let (authority, path) = validate_loopback_url(url)?;
-    let mut stream = tokio::time::timeout(
-        Duration::from_secs(8),
-        tokio::net::TcpStream::connect(&authority),
-    )
-    .await
-    .context("watchdog connect timeout")?
-    .context("watchdog connect failed")?;
+    let mut stream = tokio::time::timeout(Duration::from_secs(8), tokio::net::TcpStream::connect(&authority))
+        .await
+        .context("watchdog connect timeout")?
+        .context("watchdog connect failed")?;
     let req = format!("GET {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n");
     stream.write_all(req.as_bytes()).await?;
     read_json_response(&mut stream).await
@@ -120,13 +117,10 @@ async fn loopback_get(url: &str) -> Result<Value> {
 
 async fn loopback_post(url: &str, reason: &str) -> Result<()> {
     let (authority, path) = validate_loopback_url(url)?;
-    let mut stream = tokio::time::timeout(
-        Duration::from_secs(35),
-        tokio::net::TcpStream::connect(&authority),
-    )
-    .await
-    .context("watchdog connect timeout")?
-    .context("watchdog connect failed")?;
+    let mut stream = tokio::time::timeout(Duration::from_secs(35), tokio::net::TcpStream::connect(&authority))
+        .await
+        .context("watchdog connect timeout")?
+        .context("watchdog connect failed")?;
     let body = serde_json::json!({ "reason": reason }).to_string();
     let req = format!(
         "POST {path} HTTP/1.1\r\nHost: {authority}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",

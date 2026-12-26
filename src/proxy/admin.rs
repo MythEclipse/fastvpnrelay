@@ -10,7 +10,7 @@ use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-use crate::relay::Relay;
+use crate::proxy::relay::Relay;
 
 pub fn load_admin_token(relay: &Relay) -> Option<String> {
     if let Ok(tok) = std::env::var("FASTVPNRELAY_ADMIN_TOKEN")
@@ -55,10 +55,7 @@ pub async fn serve(listener: TcpListener, relay: Arc<Relay>) {
     }
 }
 
-async fn handle<S: AsyncReadExt + AsyncWriteExt + Unpin>(
-    stream: &mut S,
-    relay: Arc<Relay>,
-) -> Result<()> {
+async fn handle<S: AsyncReadExt + AsyncWriteExt + Unpin>(stream: &mut S, relay: Arc<Relay>) -> Result<()> {
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 2048];
     let head_end = loop {
@@ -122,10 +119,7 @@ async fn handle<S: AsyncReadExt + AsyncWriteExt + Unpin>(
             for (k, v) in m.as_object().unwrap() {
                 out.push_str(&format!("fastvpnrelay_{} {}\n", k, v));
             }
-            out.push_str(&format!(
-                "fastvpnrelay_active_keys {}\n",
-                relay.keys.key_count().await
-            ));
+            out.push_str(&format!("fastvpnrelay_active_keys {}\n", relay.keys.key_count().await));
             let head = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 out.len()
@@ -145,17 +139,10 @@ async fn handle<S: AsyncReadExt + AsyncWriteExt + Unpin>(
                 .and_then(|v| v.get("reason").and_then(|r| r.as_str()).map(str::to_string))
                 .unwrap_or_else(|| "admin_api".to_string());
             match relay.rotator.rotate(&reason, true).await {
-                Ok(rotated) => {
-                    respond_json(stream, 200, &json!({"ok": true, "rotated": rotated})).await
-                }
+                Ok(rotated) => respond_json(stream, 200, &json!({"ok": true, "rotated": rotated})).await,
                 Err(err) => {
                     tracing::warn!(error = %err, "admin rotation failed");
-                    respond_json(
-                        stream,
-                        502,
-                        &json!({"ok": false, "error": format!("{err}")}),
-                    )
-                    .await
+                    respond_json(stream, 502, &json!({"ok": false, "error": format!("{err}")})).await
                 }
             }
         }
@@ -163,11 +150,7 @@ async fn handle<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     }
 }
 
-async fn respond_json<S: AsyncWriteExt + Unpin>(
-    stream: &mut S,
-    code: u16,
-    body: &serde_json::Value,
-) -> Result<()> {
+async fn respond_json<S: AsyncWriteExt + Unpin>(stream: &mut S, code: u16, body: &serde_json::Value) -> Result<()> {
     let text = serde_json::to_string(body)?;
     let reason = if code == 200 { "OK" } else { "Bad Gateway" };
     let head = format!(

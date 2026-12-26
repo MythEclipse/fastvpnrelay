@@ -9,7 +9,7 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use anyhow::{Result, bail};
 
-use crate::config::Config;
+use crate::proxy::config::Config;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Target {
@@ -31,10 +31,7 @@ impl Target {
             if port == 0 {
                 bail!("port 0 is not allowed");
             }
-            let host = host
-                .strip_prefix('[')
-                .and_then(|h| h.strip_suffix(']'))
-                .unwrap_or(host);
+            let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
             if host.is_empty() || host.contains(char::is_whitespace) || host.contains('/') {
                 bail!("invalid host in CONNECT target");
             }
@@ -50,18 +47,8 @@ impl Target {
         if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
             bail!("unsupported URI scheme");
         }
-        let authority = rest
-            .split('/')
-            .next()
-            .unwrap_or("")
-            .split('?')
-            .next()
-            .unwrap_or("");
-        let default_port = if scheme.eq_ignore_ascii_case("https") {
-            443
-        } else {
-            80
-        };
+        let authority = rest.split('/').next().unwrap_or("").split('?').next().unwrap_or("");
+        let default_port = if scheme.eq_ignore_ascii_case("https") { 443 } else { 80 };
         let (host, port) = if let Some(bracket_end) = authority.find(']') {
             let host = &authority[1..bracket_end];
             let after = &authority[bracket_end + 1..];
@@ -73,9 +60,7 @@ impl Target {
                 .unwrap_or(default_port);
             (host, port)
         } else if let Some((h, p)) = authority.rsplit_once(':') {
-            let port = p
-                .parse::<u16>()
-                .map_err(|_| anyhow::anyhow!("invalid port"))?;
+            let port = p.parse::<u16>().map_err(|_| anyhow::anyhow!("invalid port"))?;
             (h, port)
         } else {
             (authority, default_port)
@@ -127,10 +112,8 @@ pub fn is_public_ip(ip: IpAddr) -> bool {
             }
             // 64:ff9b::/96 NAT64 — validate the embedded IPv4 address.
             let s = v6.segments();
-            if s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0
-            {
-                let v4 =
-                    Ipv4Addr::new((s[6] >> 8) as u8, s[6] as u8, (s[7] >> 8) as u8, s[7] as u8);
+            if s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0 {
+                let v4 = Ipv4Addr::new((s[6] >> 8) as u8, s[6] as u8, (s[7] >> 8) as u8, s[7] as u8);
                 return is_public_v4(v4);
             }
             true
@@ -202,11 +185,7 @@ pub fn ip_authority(ip: IpAddr, port: u16) -> String {
 /// Prefer IPv4: the upstream VPN egress (OpenVPN/Gluetun) is IPv4-only,
 /// so sending an IPv6 literal in CONNECT fails with 503.
 fn select_target_ip(addrs: &[IpAddr]) -> IpAddr {
-    addrs
-        .iter()
-        .find(|ip| ip.is_ipv4())
-        .copied()
-        .unwrap_or(addrs[0])
+    addrs.iter().find(|ip| ip.is_ipv4()).copied().unwrap_or(addrs[0])
 }
 
 #[cfg(test)]
@@ -282,12 +261,7 @@ mod tests {
             let ip: IpAddr = s.parse().unwrap();
             assert!(!is_public_ip(ip), "{s} should be blocked");
         }
-        for s in [
-            "1.1.1.1",
-            "8.8.8.8",
-            "45.127.35.244",
-            "2606:4700:4700::1111",
-        ] {
+        for s in ["1.1.1.1", "8.8.8.8", "45.127.35.244", "2606:4700:4700::1111"] {
             let ip: IpAddr = s.parse().unwrap();
             assert!(is_public_ip(ip), "{s} should be allowed");
         }
