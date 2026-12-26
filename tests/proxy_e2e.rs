@@ -38,6 +38,7 @@ fn test_config(upstream: std::net::SocketAddr, tokens: &Path, allow_private: boo
         max_header_bytes: 65_536,
         connect_timeout_secs: 10,
         upstream_connect_timeout_secs: 10,
+        idle_timeout_secs: 300,
         auto_rotate: false,
         rotate_cooldown_secs: 20,
         allowed_ports: None,
@@ -357,4 +358,101 @@ async fn public_no_auth_works_with_global_bandwidth_limit_and_auth_is_unlimited(
     let mut reply = [0u8; 64];
     let n = auth_stream.read(&mut reply).await.unwrap();
     assert_eq!(&reply[..n], b"AUTH UNLIMITED");
+}
+
+#[tokio::test]
+async fn long_lived_tunnel_survives_past_connect_timeout() {
+    let upstream = spawn_fake_upstream().await;
+    let echo = spawn_echo_server().await;
+    let mut cfg = test_config(upstream, &temp_dir("t6").join("tokens.json"), true);
+    cfg.connect_timeout_secs = 1;
+    cfg.idle_timeout_secs = 5;
+    let (relay_addr, token, _relay) = start_relay(cfg, None).await;
+
+    let mut s = TcpStream::connect(relay_addr).await.unwrap();
+    let req = format!(
+        "CONNECT 127.0.0.1:{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nProxy-Authorization: Bearer {token}\r\n\r\n",
+        echo.port(),
+        echo.port()
+    );
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut head = [0u8; 128];
+    let n = s.read(&mut head).await.unwrap();
+    assert!(
+        String::from_utf8_lossy(&head[..n]).starts_with("HTTP/1.1 200 Connection established"),
+        "expected 200 established"
+    );
+
+    s.write_all(b"first").await.unwrap();
+    let mut reply = [0u8; 64];
+    let n = s.read(&mut reply).await.unwrap();
+    assert_eq!(&reply[..n], b"FIRST");
+
+    // Sleep past connect_timeout_secs (1s) to verify active tunnels are not killed.
+    tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
+
+    s.write_all(b"second").await.unwrap();
+    let n = s.read(&mut reply).await.unwrap();
+    assert_eq!(&reply[..n], b"SECOND");
+}
+
+#[tokio::test]
+async fn idle_tunnel_closes_after_idle_timeout() {
+    let upstream = spawn_fake_upstream().await;
+    let echo = spawn_echo_server().await;
+    let mut cfg = test_config(upstream, &temp_dir("t7").join("tokens.json"), true);
+    cfg.idle_timeout_secs = 1;
+    let (relay_addr, token, relay) = start_relay(cfg, None).await;
+
+    let mut s = TcpStream::connect(relay_addr).await.unwrap();
+    let req = format!(
+        "CONNECT 127.0.0.1:{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nProxy-Authorization: Bearer {token}\r\n\r\n",
+        echo.port(),
+        echo.port()
+    );
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut head = [0u8; 128];
+    let n = s.read(&mut head).await.unwrap();
+    assert!(String::from_utf8_lossy(&head[..n]).starts_with("HTTP/1.1 200 Connection established"));
+
+    let mut buf = [0u8; 64];
+    let n = tokio::time::timeout(std::time::Duration::from_secs(3), s.read(&mut buf))
+        .await
+        .expect("idle tunnel should close promptly")
+        .unwrap_or(0);
+    assert_eq!(n, 0, "expected EOF after idle timeout");
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(relay.metrics.active.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn stalled_upstream_connect_times_out_with_502() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stalled_upstream = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut sockets = Vec::new();
+        while let Ok((s, _)) = listener.accept().await {
+            // Keep accepted sockets open without ever sending a CONNECT response.
+            sockets.push(s);
+        }
+    });
+
+    let echo = spawn_echo_server().await;
+    let mut cfg = test_config(stalled_upstream, &temp_dir("t8").join("tokens.json"), true);
+    cfg.upstream_connect_timeout_secs = 1;
+    let (relay_addr, token, _relay) = start_relay(cfg, None).await;
+
+    let started = std::time::Instant::now();
+    let req = format!(
+        "CONNECT 127.0.0.1:{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nProxy-Authorization: Bearer {token}\r\n\r\n",
+        echo.port(),
+        echo.port()
+    );
+    let resp = send_and_read(relay_addr, &req).await;
+    let elapsed = started.elapsed();
+    assert!(resp.starts_with("HTTP/1.1 502"), "got {resp}");
+    assert!(
+        elapsed < std::time::Duration::from_secs(8),
+        "expected prompt 502 on stalled upstream, took {elapsed:?}"
+    );
 }

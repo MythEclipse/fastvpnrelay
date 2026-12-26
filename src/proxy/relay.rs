@@ -242,6 +242,7 @@ impl Relay {
                 loop {
                     match listener.accept().await {
                         Ok((stream, peer)) => {
+                            configure_stream(&stream);
                             let Some(cfg) = relay.tls.current().await.ok().flatten() else {
                                 tracing::warn!(%peer, "TLS config unavailable; refusing connection");
                                 let mut stream = stream;
@@ -308,15 +309,9 @@ impl Relay {
         self.metrics.active.fetch_add(1, Ordering::Relaxed);
         let _active_guard = ActiveGuard(Arc::clone(&self.metrics));
 
-        let result = tokio::time::timeout(
-            Duration::from_secs(self.cfg.connect_timeout_secs),
-            self.handle_inner(&mut client, peer, is_tls, None),
-        )
-        .await;
-        match result {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => tracing::debug!(%peer, error = %err, "proxy request ended"),
-            Err(_) => tracing::debug!(%peer, "proxy request connect timeout"),
+        match self.handle_inner(&mut client, peer, is_tls, None).await {
+            Ok(()) => {}
+            Err(err) => tracing::debug!(%peer, error = %err, "proxy request ended"),
         }
     }
 
@@ -337,11 +332,7 @@ impl Relay {
         self.metrics.active.fetch_add(1, Ordering::Relaxed);
         let _active_guard = ActiveGuard(Arc::clone(&self.metrics));
 
-        let _ = tokio::time::timeout(
-            Duration::from_secs(self.cfg.connect_timeout_secs),
-            self.handle_inner(client, peer, is_tls, Some(head)),
-        )
-        .await;
+        let _ = self.handle_inner(client, peer, is_tls, Some(head)).await;
         Ok(())
     }
 
@@ -357,11 +348,20 @@ impl Relay {
     {
         let (bytes, head_end) = match pre_read {
             Some(head) => head,
-            None => match read_head(client, self.cfg.max_header_bytes).await {
-                Ok(h) => h,
-                Err(err) => {
+            None => match tokio::time::timeout(
+                Duration::from_secs(self.cfg.connect_timeout_secs),
+                read_head(client, self.cfg.max_header_bytes),
+            )
+            .await
+            {
+                Ok(Ok(h)) => h,
+                Ok(Err(err)) => {
                     tracing::debug!(%peer, error = %err, "bad request head");
                     let _ = write_simple(client, 400, "Bad Request").await;
+                    return Ok(());
+                }
+                Err(_) => {
+                    tracing::debug!(%peer, "request header read timeout");
                     return Ok(());
                 }
             },
@@ -434,8 +434,8 @@ impl Relay {
                 return Ok(());
             }
         };
-        let ip = match self.cfg.resolve_target(&target).await {
-            Ok(ip) => ip,
+        let ips = match self.cfg.resolve_targets(&target).await {
+            Ok(ips) => ips,
             Err(PolicyError::BlockedPort) | Err(PolicyError::BlockedAddress) => {
                 Metrics::inc(&self.metrics.denied_policy);
                 tracing::info!(%peer, key = %auth.key_name(), host = %target.host, port = target.port, "blocked destination");
@@ -453,46 +453,52 @@ impl Relay {
             }
         };
 
-        let authority = ip_authority(ip, target.port);
         // Wait briefly if a VPN exit rotation is currently in flight so new
         // tunnels land smoothly on the fresh exit IP instead of failing 502.
         self.rotator.wait_if_rotating().await;
 
-        let (mut upstream, resp_bytes, resp_end, status) = match self.connect_upstream_tunnel(&authority).await {
-            Ok((u, bytes, end, code)) if code == 200 => (u, bytes, end, code),
-            Ok((_u, _bytes, _end, code)) if code == 502 || code == 503 => {
-                self.rotator.wait_if_rotating().await;
-                tokio::time::sleep(Duration::from_millis(300)).await;
-                match self.connect_upstream_tunnel(&authority).await {
-                    Ok(res) => res,
-                    Err(err) => {
-                        Metrics::inc(&self.metrics.upstream_errors);
-                        tracing::warn!(%peer, key = %auth.key_name(), host = %target.host, error = %err, "upstream retry failed");
-                        self.log_usage(&auth, &method, &target, Some("upstream_dial_failed"), 0, 0)
-                            .await;
-                        self.maybe_rotate(err.to_string()).await;
-                        let _ = write_simple(client, 502, "Bad Gateway").await;
-                        return Ok(());
+        let max_attempts = 3usize;
+        let backoffs_ms = [300u64, 1_000u64];
+        let mut selected: Option<(TcpStream, Vec<u8>, usize, u16, std::net::IpAddr)> = None;
+        let mut last_err: Option<anyhow::Error> = None;
+
+        for attempt in 0..max_attempts {
+            let ip = ips[attempt % ips.len()];
+            let authority = ip_authority(ip, target.port);
+            match self.connect_upstream_tunnel(&authority).await {
+                Ok((u, bytes, end, code)) if code == 200 => {
+                    selected = Some((u, bytes, end, code, ip));
+                    break;
+                }
+                Ok((u, bytes, end, code)) if (code == 502 || code == 503) && attempt + 1 < max_attempts => {
+                    tracing::debug!(%peer, key = %auth.key_name(), host = %target.host, attempt, status = code, "retrying upstream CONNECT");
+                    drop((u, bytes, end));
+                    self.rotator.wait_if_rotating().await;
+                    tokio::time::sleep(Duration::from_millis(backoffs_ms[attempt])).await;
+                }
+                Ok((u, bytes, end, code)) => {
+                    selected = Some((u, bytes, end, code, ip));
+                    break;
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                    if attempt + 1 < max_attempts {
+                        self.rotator.wait_if_rotating().await;
+                        tokio::time::sleep(Duration::from_millis(backoffs_ms[attempt])).await;
                     }
                 }
             }
-            Ok(res) => res,
-            Err(_first_err) => {
-                self.rotator.wait_if_rotating().await;
-                tokio::time::sleep(Duration::from_millis(300)).await;
-                match self.connect_upstream_tunnel(&authority).await {
-                    Ok(res) => res,
-                    Err(err) => {
-                        Metrics::inc(&self.metrics.upstream_errors);
-                        tracing::warn!(%peer, key = %auth.key_name(), host = %target.host, error = %err, "upstream dial failed");
-                        self.log_usage(&auth, &method, &target, Some("upstream_dial_failed"), 0, 0)
-                            .await;
-                        self.maybe_rotate(err.to_string()).await;
-                        let _ = write_simple(client, 502, "Bad Gateway").await;
-                        return Ok(());
-                    }
-                }
-            }
+        }
+
+        let Some((mut upstream, resp_bytes, resp_end, status, ip)) = selected else {
+            let err = last_err.unwrap_or_else(|| anyhow::anyhow!("upstream dial failed"));
+            Metrics::inc(&self.metrics.upstream_errors);
+            tracing::warn!(%peer, key = %auth.key_name(), host = %target.host, error = %err, "upstream dial failed");
+            self.log_usage(&auth, &method, &target, Some("upstream_dial_failed"), 0, 0)
+                .await;
+            self.maybe_rotate(err.to_string()).await;
+            let _ = write_simple(client, 502, "Bad Gateway").await;
+            return Ok(());
         };
         if status != 200 {
             Metrics::inc(&self.metrics.upstream_errors);
@@ -520,14 +526,25 @@ impl Relay {
 
         let client_leftover = bytes[head_end..].to_vec();
         let upstream_leftover = resp_bytes[resp_end..].to_vec();
+        let setup_timeout = Duration::from_secs(self.cfg.connect_timeout_secs);
         if is_connect {
-            client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await?;
+            tokio::time::timeout(setup_timeout, async {
+                client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await?;
+                client.flush().await
+            })
+            .await
+            .context("client CONNECT response timeout")??;
         } else {
             // Origin-form request over the established tunnel.
             let origin_path = origin_form(&path);
             let rewritten = rewrite_request_head(&method, &origin_path, &target, req.headers)?;
-            upstream.write_all(rewritten.as_bytes()).await?;
-            upstream.write_all(&client_leftover).await?;
+            tokio::time::timeout(setup_timeout, async {
+                upstream.write_all(rewritten.as_bytes()).await?;
+                upstream.write_all(&client_leftover).await?;
+                upstream.flush().await
+            })
+            .await
+            .context("upstream request write timeout")??;
         }
         let client_leftover = if is_connect { client_leftover } else { Vec::new() };
 
@@ -545,8 +562,34 @@ impl Relay {
         } else {
             None
         };
-        let up = pump(client_leftover, cr, uw, m_in, limiter.clone(), false);
-        let down = pump(upstream_leftover, ur, cw, m_out, limiter, true);
+        let idle_timeout = if self.cfg.idle_timeout_secs > 0 {
+            Some(Duration::from_secs(self.cfg.idle_timeout_secs))
+        } else {
+            None
+        };
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let up = pump(
+            client_leftover,
+            cr,
+            uw,
+            m_in,
+            limiter.clone(),
+            false,
+            idle_timeout,
+            cancel_tx.clone(),
+            cancel_rx.clone(),
+        );
+        let down = pump(
+            upstream_leftover,
+            ur,
+            cw,
+            m_out,
+            limiter,
+            true,
+            idle_timeout,
+            cancel_tx,
+            cancel_rx,
+        );
         let _ = tokio::join!(up, down);
         self.log_usage(
             &auth,
@@ -589,17 +632,23 @@ impl Relay {
     }
 
     async fn connect_upstream_tunnel(&self, authority: &str) -> Result<(TcpStream, Vec<u8>, usize, u16)> {
-        let mut upstream = self.dial_upstream().await?;
-        let connect_head = self.upstream_connect_head(authority);
-        upstream.write_all(connect_head.as_bytes()).await?;
-        let (resp_bytes, resp_end) = read_head(&mut upstream, 8192).await?;
-        let mut resp_hdrs = [httparse::EMPTY_HEADER; 64];
-        let mut response = httparse::Response::new(&mut resp_hdrs);
-        let status = match response.parse(&resp_bytes[..resp_end]) {
-            Ok(httparse::Status::Complete(_)) => response.code.unwrap_or(502),
-            _ => 502,
-        };
-        Ok((upstream, resp_bytes, resp_end, status))
+        let timeout = Duration::from_secs(self.cfg.upstream_connect_timeout_secs);
+        tokio::time::timeout(timeout, async {
+            let mut upstream = self.dial_upstream().await?;
+            let connect_head = self.upstream_connect_head(authority);
+            upstream.write_all(connect_head.as_bytes()).await?;
+            upstream.flush().await?;
+            let (resp_bytes, resp_end) = read_head(&mut upstream, 8192).await?;
+            let mut resp_hdrs = [httparse::EMPTY_HEADER; 64];
+            let mut response = httparse::Response::new(&mut resp_hdrs);
+            let status = match response.parse(&resp_bytes[..resp_end]) {
+                Ok(httparse::Status::Complete(_)) => response.code.unwrap_or(502),
+                _ => 502,
+            };
+            Ok((upstream, resp_bytes, resp_end, status))
+        })
+        .await
+        .context("upstream proxy CONNECT timeout")?
     }
 
     async fn dial_upstream(&self) -> Result<TcpStream> {
@@ -725,7 +774,9 @@ fn rewrite_request_head(
     Ok(out)
 }
 
-/// Full-duplex copy with 64 KiB buffers, byte accounting, optional bandwidth limit, and half-close.
+/// Full-duplex copy with 64 KiB buffers, byte accounting, optional bandwidth limit,
+/// idle timeout, clean half-close, and fast error cancellation.
+#[allow(clippy::too_many_arguments)]
 async fn pump<RR, WW>(
     initial: Vec<u8>,
     mut reader: RR,
@@ -733,6 +784,9 @@ async fn pump<RR, WW>(
     metrics: Arc<Metrics>,
     limiter: Option<Arc<BandwidthLimiter>>,
     outbound: bool,
+    idle_timeout: Option<Duration>,
+    cancel_tx: tokio::sync::watch::Sender<bool>,
+    mut cancel_rx: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()>
 where
     RR: AsyncReadExt + Unpin,
@@ -743,7 +797,16 @@ where
         if let Some(lim) = &limiter {
             lim.acquire(initial.len()).await;
         }
-        writer.write_all(&initial).await?;
+        if let Err(err) = writer.write_all(&initial).await {
+            let _ = writer.shutdown().await;
+            let _ = cancel_tx.send(true);
+            return Err(err.into());
+        }
+        if let Err(err) = writer.flush().await {
+            let _ = writer.shutdown().await;
+            let _ = cancel_tx.send(true);
+            return Err(err.into());
+        }
         if outbound {
             metrics.add_out(initial.len() as u64);
         } else {
@@ -751,7 +814,42 @@ where
         }
     }
     loop {
-        let n = reader.read(&mut buf).await?;
+        let read_res = if let Some(idle) = idle_timeout {
+            tokio::select! {
+                _ = cancel_rx.changed() => {
+                    if *cancel_rx.borrow() {
+                        let _ = writer.shutdown().await;
+                        return Ok(());
+                    }
+                    continue;
+                }
+                res = tokio::time::timeout(idle, reader.read(&mut buf)) => res,
+            }
+        } else {
+            tokio::select! {
+                _ = cancel_rx.changed() => {
+                    if *cancel_rx.borrow() {
+                        let _ = writer.shutdown().await;
+                        return Ok(());
+                    }
+                    continue;
+                }
+                res = reader.read(&mut buf) => Ok(res),
+            }
+        };
+        let n = match read_res {
+            Ok(Ok(n)) => n,
+            Ok(Err(err)) => {
+                let _ = writer.shutdown().await;
+                let _ = cancel_tx.send(true);
+                return Err(err.into());
+            }
+            Err(_) => {
+                let _ = writer.shutdown().await;
+                let _ = cancel_tx.send(true);
+                bail!("tunnel idle timeout");
+            }
+        };
         if n == 0 {
             let _ = writer.shutdown().await;
             return Ok(());
@@ -759,7 +857,16 @@ where
         if let Some(lim) = &limiter {
             lim.acquire(n).await;
         }
-        writer.write_all(&buf[..n]).await?;
+        if let Err(err) = writer.write_all(&buf[..n]).await {
+            let _ = writer.shutdown().await;
+            let _ = cancel_tx.send(true);
+            return Err(err.into());
+        }
+        if let Err(err) = writer.flush().await {
+            let _ = writer.shutdown().await;
+            let _ = cancel_tx.send(true);
+            return Err(err.into());
+        }
         if outbound {
             metrics.add_out(n as u64);
         } else {
@@ -813,7 +920,7 @@ pub async fn bind(addr: &SocketAddr) -> Result<TcpListener> {
     Ok(TcpListener::from_std(socket.into())?)
 }
 
-fn configure_stream(stream: &TcpStream) {
+pub(crate) fn configure_stream(stream: &TcpStream) {
     let _ = stream.set_nodelay(true);
     let s = SockRef::from(stream);
     let ka = TcpKeepalive::new()

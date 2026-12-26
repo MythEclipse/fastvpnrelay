@@ -147,9 +147,9 @@ impl Config {
         !self.blocked_ports.contains(&port)
     }
 
-    /// Resolve the target and validate all resulting addresses.
-    /// Returns the concrete IP to connect to (first resolved public address).
-    pub async fn resolve_target(&self, target: &Target) -> Result<IpAddr, PolicyError> {
+    /// Resolve the target with a timeout and validate all resulting addresses.
+    /// Returns concrete IPs with IPv4 preferred and deduplicated.
+    pub async fn resolve_targets(&self, target: &Target) -> Result<Vec<IpAddr>, PolicyError> {
         if !self.port_allowed(target.port) {
             return Err(PolicyError::BlockedPort);
         }
@@ -157,11 +157,16 @@ impl Config {
             if !self.allow_private_targets && !is_public_ip(ip) {
                 return Err(PolicyError::BlockedAddress);
             }
-            return Ok(ip);
+            return Ok(vec![ip]);
         }
-        let addrs: Vec<IpAddr> = match tokio::net::lookup_host(target.authority()).await {
-            Ok(iter) => iter.map(|s| s.ip()).collect(),
-            Err(_) => return Err(PolicyError::ResolveFailed),
+        let addrs: Vec<IpAddr> = match tokio::time::timeout(
+            std::time::Duration::from_secs(8),
+            tokio::net::lookup_host(target.authority()),
+        )
+        .await
+        {
+            Ok(Ok(iter)) => iter.map(|s| s.ip()).collect(),
+            _ => return Err(PolicyError::ResolveFailed),
         };
         if addrs.is_empty() {
             return Err(PolicyError::ResolveFailed);
@@ -169,8 +174,25 @@ impl Config {
         if !self.allow_private_targets && addrs.iter().any(|ip| !is_public_ip(*ip)) {
             return Err(PolicyError::BlockedAddress);
         }
-        // Prefer IPv4 for the IPv4-only upstream VPN egress.
-        Ok(select_target_ip(&addrs))
+        // Prefer IPv4 for the IPv4-only upstream VPN egress, keeping alternates for retries.
+        let mut ordered = Vec::with_capacity(addrs.len());
+        for ip in addrs.iter().copied().filter(IpAddr::is_ipv4) {
+            if !ordered.contains(&ip) {
+                ordered.push(ip);
+            }
+        }
+        for ip in addrs.iter().copied().filter(IpAddr::is_ipv6) {
+            if !ordered.contains(&ip) {
+                ordered.push(ip);
+            }
+        }
+        Ok(ordered)
+    }
+
+    /// Resolve the target and validate all resulting addresses.
+    /// Returns the concrete IP to connect to (first resolved public address).
+    pub async fn resolve_target(&self, target: &Target) -> Result<IpAddr, PolicyError> {
+        self.resolve_targets(target).await.map(|ips| ips[0])
     }
 }
 
@@ -184,6 +206,7 @@ pub fn ip_authority(ip: IpAddr, port: u16) -> String {
 
 /// Prefer IPv4: the upstream VPN egress (OpenVPN/Gluetun) is IPv4-only,
 /// so sending an IPv6 literal in CONNECT fails with 503.
+#[cfg(test)]
 fn select_target_ip(addrs: &[IpAddr]) -> IpAddr {
     addrs.iter().find(|ip| ip.is_ipv4()).copied().unwrap_or(addrs[0])
 }

@@ -4,6 +4,7 @@
 //! a cooldown and in-flight deduplication so a burst of public failures cannot
 //! churn the VPN exit.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -16,13 +17,61 @@ pub struct Rotator {
     status_url: String,
     enabled: bool,
     cooldown: Duration,
-    state: Mutex<RotationState>,
+    state: Arc<Mutex<RotationState>>,
 }
 
 struct RotationState {
     last_rotated: Option<Instant>,
     /// Sender is kept in state while rotation is in flight; waiters hold the receiver.
     inflight: Option<(watch::Sender<bool>, watch::Receiver<bool>)>,
+}
+
+struct InflightGuard {
+    state: Arc<Mutex<RotationState>>,
+    tx: Option<watch::Sender<bool>>,
+    active: bool,
+}
+
+impl InflightGuard {
+    async fn finish(&mut self, succeeded: bool) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let mut state = self.state.lock().await;
+        if succeeded {
+            state.last_rotated = Some(Instant::now());
+        }
+        state.inflight = None;
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(true);
+        }
+    }
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let tx = self.tx.take();
+        if let Ok(mut state) = self.state.try_lock() {
+            state.inflight = None;
+            if let Some(tx) = tx {
+                let _ = tx.send(true);
+            }
+        } else {
+            let state_arc = Arc::clone(&self.state);
+            tokio::spawn(async move {
+                let mut state = state_arc.lock().await;
+                state.inflight = None;
+                if let Some(tx) = tx {
+                    let _ = tx.send(true);
+                }
+            });
+        }
+    }
 }
 
 impl Rotator {
@@ -32,10 +81,10 @@ impl Rotator {
             status_url,
             enabled,
             cooldown: Duration::from_secs(cooldown_secs.max(1)),
-            state: Mutex::new(RotationState {
+            state: Arc::new(Mutex::new(RotationState {
                 last_rotated: None,
                 inflight: None,
-            }),
+            })),
         }
     }
 
@@ -82,7 +131,7 @@ impl Rotator {
     /// Trigger an explicit manual rotation regardless of `auto_rotate`.
     /// Still respects cooldown unless `bypass_cooldown` is true, and deduplicates concurrent callers.
     pub async fn rotate_manual(&self, reason: &str, bypass_cooldown: bool) -> Result<bool> {
-        let (waiter, leader) = {
+        let (waiter, tx) = {
             let mut state = self.state.lock().await;
             if !bypass_cooldown
                 && let Some(at) = state.last_rotated
@@ -91,11 +140,11 @@ impl Rotator {
                 return Ok(false);
             }
             if let Some((_, rx)) = &state.inflight {
-                (Some(rx.clone()), false)
+                (Some(rx.clone()), None)
             } else {
                 let (tx, rx) = watch::channel(false);
-                state.inflight = Some((tx, rx));
-                (None, true)
+                state.inflight = Some((tx.clone(), rx));
+                (None, Some(tx))
             }
         };
         if let Some(mut rx) = waiter {
@@ -106,17 +155,17 @@ impl Rotator {
             }
             return Ok(false);
         }
-        if !leader {
+        let Some(tx) = tx else {
             return Ok(false);
-        }
+        };
+        let mut guard = InflightGuard {
+            state: Arc::clone(&self.state),
+            tx: Some(tx),
+            active: true,
+        };
 
         let result = loopback_post(&self.rotate_url, reason).await;
-        let mut state = self.state.lock().await;
-        state.last_rotated = Some(Instant::now());
-        if let Some((tx, _)) = state.inflight.take() {
-            let _ = tx.send(true);
-        }
-        drop(state);
+        guard.finish(result.is_ok()).await;
         result?;
         Ok(true)
     }
@@ -139,33 +188,41 @@ fn validate_loopback_url(url: &str) -> Result<(String, String)> {
 
 async fn loopback_get(url: &str) -> Result<Value> {
     let (authority, path) = validate_loopback_url(url)?;
-    let mut stream = tokio::time::timeout(Duration::from_secs(8), tokio::net::TcpStream::connect(&authority))
-        .await
-        .context("watchdog connect timeout")?
-        .context("watchdog connect failed")?;
-    let req = format!("GET {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n");
-    stream.write_all(req.as_bytes()).await?;
-    read_json_response(&mut stream).await
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let mut stream = tokio::net::TcpStream::connect(&authority)
+            .await
+            .context("watchdog connect failed")?;
+        let req = format!("GET {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n");
+        stream.write_all(req.as_bytes()).await?;
+        stream.flush().await?;
+        read_json_response(&mut stream).await
+    })
+    .await
+    .context("watchdog GET timeout")?
 }
 
 async fn loopback_post(url: &str, reason: &str) -> Result<()> {
     let (authority, path) = validate_loopback_url(url)?;
-    let mut stream = tokio::time::timeout(Duration::from_secs(35), tokio::net::TcpStream::connect(&authority))
-        .await
-        .context("watchdog connect timeout")?
-        .context("watchdog connect failed")?;
-    let body = serde_json::json!({ "reason": reason }).to_string();
-    let req = format!(
-        "POST {path} HTTP/1.1\r\nHost: {authority}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    stream.write_all(req.as_bytes()).await?;
-    let value = read_json_response(&mut stream).await?;
-    if value.get("ok").and_then(Value::as_bool) != Some(true) {
-        bail!("watchdog rotation failed: {value}");
-    }
-    tracing::info!(reason = reason, response = %value, "VPN exit rotated");
-    Ok(())
+    tokio::time::timeout(Duration::from_secs(45), async {
+        let mut stream = tokio::net::TcpStream::connect(&authority)
+            .await
+            .context("watchdog connect failed")?;
+        let body = serde_json::json!({ "reason": reason }).to_string();
+        let req = format!(
+            "POST {path} HTTP/1.1\r\nHost: {authority}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(req.as_bytes()).await?;
+        stream.flush().await?;
+        let value = read_json_response(&mut stream).await?;
+        if value.get("ok").and_then(Value::as_bool) != Some(true) {
+            bail!("watchdog rotation failed: {value}");
+        }
+        tracing::info!(reason = reason, response = %value, "VPN exit rotated");
+        Ok(())
+    })
+    .await
+    .context("watchdog POST timeout")?
 }
 
 /// Minimal HTTP/1.1 response reader for loopback JSON endpoints.
@@ -237,5 +294,24 @@ mod tests {
         tokio::time::timeout(Duration::from_millis(200), rotator.wait_if_rotating())
             .await
             .expect("wait_if_rotating should return immediately when idle");
+    }
+
+    #[tokio::test]
+    async fn failed_rotation_clears_inflight_and_skips_cooldown() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let rotator = Rotator::new(
+            format!("http://127.0.0.1:{port}/rotate"),
+            format!("http://127.0.0.1:{port}/status"),
+            false,
+            60,
+        );
+        assert!(rotator.rotate_manual("test_fail_1", false).await.is_err());
+        tokio::time::timeout(Duration::from_millis(200), rotator.wait_if_rotating())
+            .await
+            .expect("wait_if_rotating should not wedge after failed rotation");
+        // Failed rotation must not record cooldown, so a second attempt still dials and errors.
+        assert!(rotator.rotate_manual("test_fail_2", false).await.is_err());
     }
 }

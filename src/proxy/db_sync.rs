@@ -156,11 +156,15 @@ pub async fn record_usage(record: UsageRecord<'_>) -> laravel::Result<()> {
         bytes_in,
         bytes_out,
     } = record;
-    let key_id = RelayKey::query()
-        .filter(RelayKey::name.eq(key_name))
-        .first()
-        .await?
-        .map(|k| k.id);
+    let key_id = if key_name == "public" {
+        None
+    } else {
+        RelayKey::query()
+            .filter(RelayKey::name.eq(key_name))
+            .first()
+            .await?
+            .map(|k| k.id)
+    };
     create!(RelayUsage {
         relay_key_id: key_id,
         key_name,
@@ -192,24 +196,26 @@ pub async fn record_usage_if_context(record: UsageRecord<'_>) {
         record.bytes_in,
         record.bytes_out,
     );
-    let _ = ctx
-        .clone()
-        .scope(async move {
-            let (key_name, method, host, port, allowed, reason, bytes_in, bytes_out) = owned;
-            if let Err(err) = record_usage(UsageRecord {
-                key_name: &key_name,
-                method: &method,
-                host: &host,
-                port,
-                allowed,
-                reason: reason.as_deref(),
-                bytes_in,
-                bytes_out,
+    let ctx = ctx.clone();
+    tokio::spawn(async move {
+        let _ = ctx
+            .scope(async move {
+                let (key_name, method, host, port, allowed, reason, bytes_in, bytes_out) = owned;
+                if let Err(err) = record_usage(UsageRecord {
+                    key_name: &key_name,
+                    method: &method,
+                    host: &host,
+                    port,
+                    allowed,
+                    reason: reason.as_deref(),
+                    bytes_in,
+                    bytes_out,
+                })
+                .await
+                {
+                    tracing::debug!(error = %err, "failed to record relay usage");
+                }
             })
-            .await
-            {
-                tracing::debug!(error = %err, "failed to record relay usage");
-            }
-        })
-        .await;
+            .await;
+    });
 }

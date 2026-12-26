@@ -95,7 +95,15 @@ pub async fn run() -> Result<()> {
             "fastvpnrelay (Laravel + Halogen) listening"
         );
         loop {
-            let (stream, peer) = listener.accept().await?;
+            let (stream, peer) = match listener.accept().await {
+                Ok(conn) => conn,
+                Err(err) => {
+                    tracing::warn!(error = %err, "public accept failed");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+            };
+            relay::configure_stream(&stream);
             let relay = Arc::clone(&relay);
             let router = Arc::clone(&router);
             tokio::spawn(async move {
@@ -117,12 +125,17 @@ async fn handle_tls_connection(
     let Some(tls_config) = relay.tls_config().await? else {
         bail!("TLS certificate not configured");
     };
-    let mut tls = TlsAcceptor::from(tls_config)
-        .accept(stream)
+    let mut tls = tokio::time::timeout(Duration::from_secs(15), TlsAcceptor::from(tls_config).accept(stream))
         .await
+        .context("TLS handshake timeout")?
         .context("TLS handshake failed")?;
 
-    let head = relay::read_head(&mut tls, 16 * 1024).await?;
+    let head = tokio::time::timeout(
+        Duration::from_secs(relay.cfg.connect_timeout_secs),
+        relay::read_head(&mut tls, relay.cfg.max_header_bytes),
+    )
+    .await
+    .context("request header read timeout")??;
     let first_line = std::str::from_utf8(&head.0[..head.1.min(512)])
         .unwrap_or("")
         .lines()
