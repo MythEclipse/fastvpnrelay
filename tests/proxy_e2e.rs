@@ -43,6 +43,8 @@ fn test_config(upstream: std::net::SocketAddr, tokens: &Path, allow_private: boo
         allowed_ports: None,
         blocked_ports: vec![],
         allow_private_targets: allow_private,
+        public_no_auth: false,
+        public_bandwidth_bytes_per_sec: 1_048_576,
         max_concurrent_connections: 128,
     }
 }
@@ -297,4 +299,62 @@ async fn rate_limit_and_hot_revocation() {
     relay.keys.maybe_reload().await;
     let third = send_and_read(relay_addr, &req).await;
     assert!(third.starts_with("HTTP/1.1 407"), "got {third}");
+}
+
+#[tokio::test]
+async fn public_no_auth_works_with_global_bandwidth_limit_and_auth_is_unlimited() {
+    let upstream = spawn_fake_upstream().await;
+    let echo = spawn_echo_server().await;
+    let mut cfg = test_config(upstream, &temp_dir("t5").join("tokens.json"), true);
+    cfg.public_no_auth = true;
+    // Set a low global bandwidth cap so public traffic can be verified as allowed,
+    // while invalid tokens are still rejected with 407.
+    cfg.public_bandwidth_bytes_per_sec = 65_536;
+    let (relay_addr, token, _relay) = start_relay(cfg, None).await;
+
+    // Invalid token must still be rejected with 407.
+    let bad_auth = send_and_read(
+        relay_addr,
+        &format!(
+            "CONNECT 127.0.0.1:{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nProxy-Authorization: Bearer fvr_invalid\r\n\r\n",
+            echo.port(),
+            echo.port()
+        ),
+    )
+    .await;
+    assert!(bad_auth.starts_with("HTTP/1.1 407"), "got {bad_auth}");
+
+    // Missing token succeeds via public mode.
+    let mut pub_stream = TcpStream::connect(relay_addr).await.unwrap();
+    let pub_req = format!(
+        "CONNECT 127.0.0.1:{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+        echo.port(),
+        echo.port()
+    );
+    pub_stream.write_all(pub_req.as_bytes()).await.unwrap();
+    let mut head = [0u8; 128];
+    let n = pub_stream.read(&mut head).await.unwrap();
+    let head = String::from_utf8_lossy(&head[..n]).to_string();
+    assert!(head.starts_with("HTTP/1.1 200 Connection established"), "got {head}");
+    pub_stream.write_all(b"public ok").await.unwrap();
+    let mut reply = [0u8; 64];
+    let n = pub_stream.read(&mut reply).await.unwrap();
+    assert_eq!(&reply[..n], b"PUBLIC OK");
+
+    // Valid token still succeeds (bypasses public bandwidth limiter).
+    let mut auth_stream = TcpStream::connect(relay_addr).await.unwrap();
+    let auth_req = format!(
+        "CONNECT 127.0.0.1:{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nProxy-Authorization: Bearer {token}\r\n\r\n",
+        echo.port(),
+        echo.port()
+    );
+    auth_stream.write_all(auth_req.as_bytes()).await.unwrap();
+    let mut head = [0u8; 128];
+    let n = auth_stream.read(&mut head).await.unwrap();
+    let head = String::from_utf8_lossy(&head[..n]).to_string();
+    assert!(head.starts_with("HTTP/1.1 200 Connection established"), "got {head}");
+    auth_stream.write_all(b"auth unlimited").await.unwrap();
+    let mut reply = [0u8; 64];
+    let n = auth_stream.read(&mut reply).await.unwrap();
+    assert_eq!(&reply[..n], b"AUTH UNLIMITED");
 }

@@ -36,6 +36,11 @@ connect_timeout_secs = 15
 upstream_connect_timeout_secs = 12
 max_concurrent_connections = 512
 
+# Allow unauthenticated public proxy requests with a shared global bandwidth cap.
+# Authenticated clients (valid API key) bypass the bandwidth cap (unlimited).
+public_no_auth = true
+public_bandwidth_bytes_per_sec = 524288
+
 # Auto-rotate the VPN exit when upstream CONNECT fails with 429/5xx
 # (rate-limited by rotate_cooldown_secs and deduplicated in-flight).
 auto_rotate = false

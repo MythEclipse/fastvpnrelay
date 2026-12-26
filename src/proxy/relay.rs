@@ -129,20 +129,86 @@ fn load_server_config(cert_path: &Path, key_path: &Path) -> Result<Arc<rustls::S
     Ok(Arc::new(cfg))
 }
 
+/// Global token-bucket bandwidth limiter shared across unauthenticated public clients.
+pub struct BandwidthLimiter {
+    rate_bps: f64,
+    capacity: f64,
+    state: Mutex<(f64, std::time::Instant)>,
+}
+
+impl BandwidthLimiter {
+    pub fn new(bytes_per_sec: u64) -> Self {
+        let rate = bytes_per_sec.max(1) as f64;
+        let capacity = rate.max(COPY_BUF as f64);
+        Self {
+            rate_bps: rate,
+            capacity,
+            state: Mutex::new((capacity, std::time::Instant::now())),
+        }
+    }
+
+    pub async fn acquire(&self, mut bytes: usize) {
+        while bytes > 0 {
+            let chunk = (bytes as f64).min(self.capacity);
+            let wait = {
+                let mut state = self.state.lock().await;
+                let now = std::time::Instant::now();
+                let elapsed = now.duration_since(state.1).as_secs_f64();
+                state.1 = now;
+                state.0 = (state.0 + elapsed * self.rate_bps).min(self.capacity);
+                if state.0 >= chunk {
+                    state.0 -= chunk;
+                    bytes = bytes.saturating_sub(chunk as usize);
+                    None
+                } else {
+                    let deficit = chunk - state.0;
+                    Some(Duration::from_secs_f64((deficit / self.rate_bps).max(0.001)))
+                }
+            };
+            if let Some(d) = wait {
+                tokio::time::sleep(d).await;
+            }
+        }
+    }
+}
+
+enum ClientAuth {
+    Authenticated(crate::proxy::auth::Authorized),
+    Public {
+        _global_permit: tokio::sync::OwnedSemaphorePermit,
+    },
+}
+
+impl ClientAuth {
+    fn key_name(&self) -> &str {
+        match self {
+            Self::Authenticated(a) => &a.name,
+            Self::Public { .. } => "public",
+        }
+    }
+
+    fn is_public(&self) -> bool {
+        matches!(self, Self::Public { .. })
+    }
+}
+
 pub struct Relay {
     pub cfg: Arc<Config>,
     pub keys: Arc<KeyStore>,
     pub rotator: Arc<Rotator>,
     pub metrics: Arc<Metrics>,
     global: Arc<Semaphore>,
+    public_limiter: Arc<BandwidthLimiter>,
     tls: Arc<TlsState>,
 }
 
 impl Relay {
     pub fn new(cfg: Config, keys: Arc<KeyStore>, rotator: Arc<Rotator>) -> Arc<Self> {
         let tls = TlsState::new(cfg.tls_cert.clone(), cfg.tls_key.clone());
+        let public_limiter = Arc::new(BandwidthLimiter::new(cfg.public_bandwidth_bytes_per_sec));
         Arc::new(Self {
             global: Arc::new(Semaphore::new(cfg.max_concurrent_connections.max(1))),
+            public_limiter,
             cfg: Arc::new(cfg),
             keys,
             rotator,
@@ -310,23 +376,35 @@ impl Relay {
         let is_connect = method.eq_ignore_ascii_case("CONNECT");
 
         // Authenticate before any DNS resolution or upstream dial.
-        let Some(token) = extract_token(req.headers) else {
-            Metrics::inc(&self.metrics.denied_auth);
-            let _ = write_407(client).await;
-            return Ok(());
-        };
-        let auth = match self.keys.authorize(&token, Arc::clone(&self.global)).await {
-            Ok(a) => a,
-            Err(AuthError::Unauthorized) => {
+        // Missing token is allowed as globally bandwidth-limited public traffic
+        // when `public_no_auth` is enabled; invalid tokens are always rejected.
+        let auth = match extract_token(req.headers) {
+            Some(token) => match self.keys.authorize(&token, Arc::clone(&self.global)).await {
+                Ok(a) => ClientAuth::Authenticated(a),
+                Err(AuthError::Unauthorized) => {
+                    Metrics::inc(&self.metrics.denied_auth);
+                    tracing::info!(%peer, "rejected invalid API key");
+                    let _ = write_407(client).await;
+                    return Ok(());
+                }
+                Err(AuthError::RateLimited { retry_after_secs }) => {
+                    Metrics::inc(&self.metrics.denied_rate);
+                    tracing::info!(%peer, key = %auth_key_label(&token), "rate limited API key");
+                    let _ = write_simple_with_retry(client, 429, "Too Many Requests", retry_after_secs).await;
+                    return Ok(());
+                }
+            },
+            None if self.cfg.public_no_auth => match Arc::clone(&self.global).try_acquire_owned() {
+                Ok(permit) => ClientAuth::Public { _global_permit: permit },
+                Err(_) => {
+                    Metrics::inc(&self.metrics.denied_rate);
+                    let _ = write_simple_with_retry(client, 429, "Too Many Requests", 5).await;
+                    return Ok(());
+                }
+            },
+            None => {
                 Metrics::inc(&self.metrics.denied_auth);
-                tracing::info!(%peer, "rejected invalid API key");
                 let _ = write_407(client).await;
-                return Ok(());
-            }
-            Err(AuthError::RateLimited { retry_after_secs }) => {
-                Metrics::inc(&self.metrics.denied_rate);
-                tracing::info!(%peer, key = %auth_key_label(&token), "rate limited API key");
-                let _ = write_simple_with_retry(client, 429, "Too Many Requests", retry_after_secs).await;
                 return Ok(());
             }
         };
@@ -356,7 +434,7 @@ impl Relay {
             Ok(ip) => ip,
             Err(PolicyError::BlockedPort) | Err(PolicyError::BlockedAddress) => {
                 Metrics::inc(&self.metrics.denied_policy);
-                tracing::info!(%peer, key = %auth.name, host = %target.host, port = target.port, "blocked destination");
+                tracing::info!(%peer, key = %auth.key_name(), host = %target.host, port = target.port, "blocked destination");
                 self.log_usage(&auth, &method, &target, Some("blocked_destination"), 0, 0)
                     .await;
                 let _ = write_simple(client, 403, "Forbidden").await;
@@ -376,7 +454,7 @@ impl Relay {
             Ok(u) => u,
             Err(err) => {
                 Metrics::inc(&self.metrics.upstream_errors);
-                tracing::warn!(%peer, key = %auth.name, host = %target.host, error = %err, "upstream dial failed");
+                tracing::warn!(%peer, key = %auth.key_name(), host = %target.host, error = %err, "upstream dial failed");
                 self.log_usage(&auth, &method, &target, Some("upstream_dial_failed"), 0, 0)
                     .await;
                 self.maybe_rotate(err.to_string()).await;
@@ -414,7 +492,7 @@ impl Relay {
         };
         if status != 200 {
             Metrics::inc(&self.metrics.upstream_errors);
-            tracing::warn!(%peer, key = %auth.name, host = %target.host, status, "upstream CONNECT rejected");
+            tracing::warn!(%peer, key = %auth.key_name(), host = %target.host, status, "upstream CONNECT rejected");
             self.log_usage(&auth, &method, &target, Some("upstream_rejected"), 0, 0)
                 .await;
             if status == 429 || status >= 500 || status == 407 {
@@ -427,7 +505,7 @@ impl Relay {
         Metrics::inc(&self.metrics.allowed);
         tracing::info!(
             %peer,
-            key = %auth.name,
+            key = %auth.key_name(),
             %method,
             host = %target.host,
             port = target.port,
@@ -458,8 +536,13 @@ impl Relay {
             self.metrics.bytes_in.load(Ordering::Relaxed),
             self.metrics.bytes_out.load(Ordering::Relaxed),
         );
-        let up = pump(client_leftover, cr, uw, m_in, false);
-        let down = pump(upstream_leftover, ur, cw, m_out, true);
+        let limiter = if auth.is_public() {
+            Some(Arc::clone(&self.public_limiter))
+        } else {
+            None
+        };
+        let up = pump(client_leftover, cr, uw, m_in, limiter.clone(), false);
+        let down = pump(upstream_leftover, ur, cw, m_out, limiter, true);
         let _ = tokio::join!(up, down);
         self.log_usage(
             &auth,
@@ -481,7 +564,7 @@ impl Relay {
 
     async fn log_usage(
         &self,
-        auth: &crate::proxy::auth::Authorized,
+        auth: &ClientAuth,
         method: &str,
         target: &Target,
         reason: Option<&str>,
@@ -489,7 +572,7 @@ impl Relay {
         bytes_out: u64,
     ) {
         db_sync::record_usage_if_context(UsageRecord {
-            key_name: &auth.name,
+            key_name: auth.key_name(),
             method,
             host: &target.host,
             port: target.port,
@@ -624,12 +707,13 @@ fn rewrite_request_head(
     Ok(out)
 }
 
-/// Full-duplex copy with 64 KiB buffers, byte accounting and half-close.
+/// Full-duplex copy with 64 KiB buffers, byte accounting, optional bandwidth limit, and half-close.
 async fn pump<RR, WW>(
     initial: Vec<u8>,
     mut reader: RR,
     mut writer: WW,
     metrics: Arc<Metrics>,
+    limiter: Option<Arc<BandwidthLimiter>>,
     outbound: bool,
 ) -> Result<()>
 where
@@ -638,6 +722,9 @@ where
 {
     let mut buf = vec![0u8; COPY_BUF];
     if !initial.is_empty() {
+        if let Some(lim) = &limiter {
+            lim.acquire(initial.len()).await;
+        }
         writer.write_all(&initial).await?;
         if outbound {
             metrics.add_out(initial.len() as u64);
@@ -650,6 +737,9 @@ where
         if n == 0 {
             let _ = writer.shutdown().await;
             return Ok(());
+        }
+        if let Some(lim) = &limiter {
+            lim.acquire(n).await;
         }
         writer.write_all(&buf[..n]).await?;
         if outbound {
@@ -744,5 +834,20 @@ mod tests {
         assert!(!out.contains("Proxy-Authorization"));
         assert!(!out.contains("Proxy-Connection"));
         assert!(!out.contains("X-Foo"));
+    }
+
+    #[tokio::test]
+    async fn bandwidth_limiter_throttles_beyond_capacity() {
+        let lim = BandwidthLimiter::new(100_000);
+        // Drain the initial burst capacity (100_000 bytes).
+        lim.acquire(100_000).await;
+        let start = std::time::Instant::now();
+        // Next 20_000 bytes at 100_000 B/s should take ~200ms.
+        lim.acquire(20_000).await;
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(150),
+            "expected throttling >= 150ms, got {elapsed:?}"
+        );
     }
 }

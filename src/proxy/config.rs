@@ -48,6 +48,10 @@ pub struct Config {
     pub blocked_ports: Vec<u16>,
     /// Allow private destinations (tests / trusted LAN deployments only).
     pub allow_private_targets: bool,
+    /// Allow unauthenticated public proxy requests (rate-limited globally by bandwidth).
+    pub public_no_auth: bool,
+    /// Global combined bandwidth cap (bytes/sec) shared across all unauthenticated clients.
+    pub public_bandwidth_bytes_per_sec: u64,
     pub max_concurrent_connections: usize,
 }
 
@@ -73,6 +77,8 @@ struct ConfigFile {
     allowed_ports: Option<Vec<u16>>,
     blocked_ports: Option<Vec<u16>>,
     allow_private_targets: Option<bool>,
+    public_no_auth: Option<bool>,
+    public_bandwidth_bytes_per_sec: Option<u64>,
     max_concurrent_connections: Option<usize>,
 }
 
@@ -156,6 +162,12 @@ impl Config {
                 .blocked_ports
                 .unwrap_or_else(|| vec![22, 23, 25, 110, 143, 465, 587, 993, 995, 3306, 5432, 6379]),
             allow_private_targets: env_bool("FASTVPNRELAY_ALLOW_PRIVATE_TARGETS", file.allow_private_targets, false)?,
+            public_no_auth: env_bool("FASTVPNRELAY_PUBLIC_NO_AUTH", file.public_no_auth, true)?,
+            public_bandwidth_bytes_per_sec: env_num(
+                "FASTVPNRELAY_PUBLIC_BANDWIDTH_BPS",
+                file.public_bandwidth_bytes_per_sec,
+                524_288,
+            )?,
             max_concurrent_connections: env_num(
                 "FASTVPNRELAY_MAX_CONCURRENT_CONNECTIONS",
                 file.max_concurrent_connections,
