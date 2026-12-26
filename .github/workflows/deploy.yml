@@ -1,0 +1,47 @@
+name: Build and deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary
+        run: cargo build --release --locked
+      - name: Package artifact
+        run: |
+          mkdir -p dist
+          install -m 0755 target/release/fastvpnrelay dist/fastvpnrelay
+          cp deploy/fastvpnrelay.service dist/fastvpnrelay.service
+          cp config/fastvpnrelay.toml dist/fastvpnrelay.toml
+          tar -czf dist/fastvpnrelay-linux-amd64.tar.gz -C dist \
+            fastvpnrelay fastvpnrelay.service fastvpnrelay.toml
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fastvpnrelay-linux-amd64
+          path: dist/fastvpnrelay-linux-amd64.tar.gz
+          if-no-files-found: error
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger restricted deploy command on orangevps
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/fvr_key
+          chmod 600 ~/.ssh/fvr_key
+          ssh-keyscan -H "$DEPLOY_HOST" >> ~/.ssh/known_hosts 2>/dev/null || true
+          ssh -i ~/.ssh/fvr_key -o IdentitiesOnly=yes \
+            "$DEPLOY_USER@$DEPLOY_HOST" "deploy ${{ github.run_id }} ${{ github.sha }}"

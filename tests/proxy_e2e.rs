@@ -1,0 +1,327 @@
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use base64::Engine as _;
+use fastvpnrelay::auth::{KeyStore, RateConfig, create_key, revoke_key};
+use fastvpnrelay::config::Config;
+use fastvpnrelay::relay::{Relay, bind};
+use fastvpnrelay::rotation::Rotator;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("fvr-e2e-{}-{}-{}", std::process::id(), tag, n));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn test_config(upstream: std::net::SocketAddr, tokens: &Path, allow_private: bool) -> Config {
+    Config {
+        public_listen: "0.0.0.0:0".parse().unwrap(),
+        local_listen: "127.0.0.1:0".parse().unwrap(),
+        admin_listen: "127.0.0.1:0".parse().unwrap(),
+        upstream,
+        upstream_auth: None,
+        rotate_url: "http://127.0.0.1:18889/rotate".into(),
+        status_url: "http://127.0.0.1:18889/status".into(),
+        tls_cert: PathBuf::from("/nonexistent.crt"),
+        tls_key: PathBuf::from("/nonexistent.key"),
+        tokens_file: tokens.to_path_buf(),
+        admin_token_file: tokens.with_extension("admin"),
+        default_rpm: 60,
+        default_max_concurrent: 16,
+        max_header_bytes: 65_536,
+        connect_timeout_secs: 10,
+        upstream_connect_timeout_secs: 10,
+        auto_rotate: false,
+        rotate_cooldown_secs: 20,
+        allowed_ports: None,
+        blocked_ports: vec![],
+        allow_private_targets: allow_private,
+        max_concurrent_connections: 128,
+    }
+}
+
+/// Minimal HTTP CONNECT proxy that stands in for Gluetun on :18888.
+async fn spawn_fake_upstream() -> std::net::SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut client, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                let head_end = loop {
+                    if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break p + 4;
+                    }
+                    let n = client.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                };
+                let head = String::from_utf8_lossy(&buf[..head_end]);
+                let target = head
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("");
+                let Ok(mut upstream) = TcpStream::connect(target).await else {
+                    let _ = client
+                        .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                        .await;
+                    return;
+                };
+                let _ = client
+                    .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                    .await;
+                let _ = upstream.write_all(&buf[head_end..]).await;
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+            });
+        }
+    });
+    addr
+}
+
+/// Raw TCP echo server (uppercases input) for verifying CONNECT tunnels.
+async fn spawn_echo_server() -> std::net::SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = s.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let upper: Vec<u8> = buf[..n].iter().map(|b| b.to_ascii_uppercase()).collect();
+                    if s.write_all(&upper).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+/// HTTP origin server that echoes the received request line and checks that
+/// proxy credentials were stripped.
+async fn spawn_http_server() -> std::net::SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                let head_end = loop {
+                    if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break p + 4;
+                    }
+                    let n = s.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                };
+                let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                let body = format!(
+                    "request_line={}|has_proxy_auth={}",
+                    head.lines().next().unwrap_or(""),
+                    head.to_ascii_lowercase().contains("proxy-authorization")
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    addr
+}
+
+async fn start_relay(cfg: Config, rpm: Option<u32>) -> (std::net::SocketAddr, String, Arc<Relay>) {
+    let token = create_key(&cfg.tokens_file, "client", rpm, None).unwrap();
+    let keys = KeyStore::load(
+        cfg.tokens_file.clone(),
+        RateConfig {
+            rpm: cfg.default_rpm,
+            max_concurrent: cfg.default_max_concurrent,
+        },
+    )
+    .unwrap();
+    let rotator = Arc::new(Rotator::new(
+        cfg.rotate_url.clone(),
+        cfg.status_url.clone(),
+        false,
+        20,
+    ));
+    let relay = Relay::new(cfg, keys, rotator);
+    let listener = bind(&"127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let r = Arc::clone(&relay);
+    tokio::spawn(async move { r.serve_plain(listener).await });
+    (addr, token, relay)
+}
+
+async fn send_and_read(addr: std::net::SocketAddr, req: &str) -> String {
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut out = Vec::new();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), s.read_to_end(&mut out)).await;
+    String::from_utf8_lossy(&out).to_string()
+}
+
+#[tokio::test]
+async fn connect_requires_auth_and_tunnels_raw_bytes() {
+    let upstream = spawn_fake_upstream().await;
+    let echo = spawn_echo_server().await;
+    let (relay_addr, token, _relay) = start_relay(
+        test_config(upstream, &temp_dir("t1").join("tokens.json"), true),
+        None,
+    )
+    .await;
+
+    let no_auth = send_and_read(
+        relay_addr,
+        &format!(
+            "CONNECT 127.0.0.1:{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+            echo.port(),
+            echo.port()
+        ),
+    )
+    .await;
+    assert!(no_auth.starts_with("HTTP/1.1 407"), "got {no_auth}");
+    assert!(no_auth.contains("Proxy-Authenticate: Basic"));
+
+    let mut s = TcpStream::connect(relay_addr).await.unwrap();
+    let req = format!(
+        "CONNECT 127.0.0.1:{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nProxy-Authorization: Basic {}\r\n\r\n",
+        echo.port(),
+        echo.port(),
+        base64::engine::general_purpose::STANDARD.encode(format!("relay:{token}"))
+    );
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut head = [0u8; 128];
+    let n = s.read(&mut head).await.unwrap();
+    let head = String::from_utf8_lossy(&head[..n]).to_string();
+    assert!(
+        head.starts_with("HTTP/1.1 200 Connection established"),
+        "got {head}"
+    );
+    s.write_all(b"hello tunnel").await.unwrap();
+    let mut reply = [0u8; 64];
+    let n = s.read(&mut reply).await.unwrap();
+    assert_eq!(&reply[..n], b"HELLO TUNNEL");
+}
+
+#[tokio::test]
+async fn absolute_uri_http_is_rewritten_and_proxy_headers_stripped() {
+    let upstream = spawn_fake_upstream().await;
+    let http = spawn_http_server().await;
+    let (relay_addr, token, _relay) = start_relay(
+        test_config(upstream, &temp_dir("t2").join("tokens.json"), true),
+        None,
+    )
+    .await;
+
+    let req = format!(
+        "GET http://127.0.0.1:{}/hello?q=1 HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nProxy-Authorization: Bearer {token}\r\nProxy-Connection: keep-alive\r\nConnection: close\r\n\r\n",
+        http.port(),
+        http.port()
+    );
+    let resp = send_and_read(relay_addr, &req).await;
+    assert!(resp.contains("HTTP/1.1 200 OK"), "got {resp}");
+    assert!(
+        resp.contains("request_line=GET /hello?q=1 HTTP/1.1"),
+        "got {resp}"
+    );
+    assert!(resp.contains("has_proxy_auth=false"), "got {resp}");
+    assert!(!resp.contains(&token), "token leaked to origin: {resp}");
+}
+
+#[tokio::test]
+async fn private_targets_are_blocked_by_default() {
+    let upstream = spawn_fake_upstream().await;
+    let echo = spawn_echo_server().await;
+    let (relay_addr, token, _relay) = start_relay(
+        test_config(upstream, &temp_dir("t3").join("tokens.json"), false),
+        None,
+    )
+    .await;
+
+    let req = format!(
+        "CONNECT 127.0.0.1:{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nProxy-Authorization: Bearer {token}\r\n\r\n",
+        echo.port(),
+        echo.port()
+    );
+    let resp = send_and_read(relay_addr, &req).await;
+    assert!(resp.starts_with("HTTP/1.1 403"), "got {resp}");
+}
+
+#[tokio::test]
+async fn rate_limit_and_hot_revocation() {
+    let upstream = spawn_fake_upstream().await;
+    let echo = spawn_echo_server().await;
+    let dir = temp_dir("t4");
+    let tokens = dir.join("tokens.json");
+    let (relay_addr, token, relay) = {
+        let cfg = test_config(upstream, &tokens, true);
+        let token = create_key(&tokens, "client", Some(1), None).unwrap();
+        let keys = KeyStore::load(
+            tokens.clone(),
+            RateConfig {
+                rpm: 60,
+                max_concurrent: 16,
+            },
+        )
+        .unwrap();
+        let rotator = Arc::new(Rotator::new(
+            cfg.rotate_url.clone(),
+            cfg.status_url.clone(),
+            false,
+            20,
+        ));
+        let relay = Relay::new(cfg, keys, rotator);
+        let listener = bind(&"127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let r = Arc::clone(&relay);
+        tokio::spawn(async move { r.serve_plain(listener).await });
+        (addr, token, relay)
+    };
+    let req = format!(
+        "CONNECT 127.0.0.1:{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nProxy-Authorization: Bearer {token}\r\n\r\n",
+        echo.port(),
+        echo.port()
+    );
+    let first = send_and_read(relay_addr, &req).await;
+    assert!(first.is_empty() || first.contains("200"), "got {first}");
+    let second = send_and_read(relay_addr, &req).await;
+    assert!(second.starts_with("HTTP/1.1 429"), "got {second}");
+    assert!(second.contains("Retry-After: 60"), "got {second}");
+
+    revoke_key(&tokens, "client").unwrap();
+    relay.keys.maybe_reload().await;
+    let third = send_and_read(relay_addr, &req).await;
+    assert!(third.starts_with("HTTP/1.1 407"), "got {third}");
+}

@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Forced command for the GitHub Actions deploy key on orangevps.
+# Accepts exactly: deploy <run_id> <sha>
+set -euo pipefail
+
+if [[ $# -ne 3 || "$1" != "deploy" || ! "$2" =~ ^[0-9]+$ || ! "$3" =~ ^[0-9a-f]{7,40}$ ]]; then
+    echo "forbidden command" >&2
+    exit 1
+fi
+
+RUN_ID="$2"
+SHA="$3"
+DIR=$(mktemp -d /home/code/.cache/fvr-deploy.XXXXXX)
+trap 'rm -rf "$DIR"' EXIT
+
+gh run download "$RUN_ID" --repo MythEclipse/fastvpnrelay --name fastvpnrelay-linux-amd64 --dir "$DIR"
+sudo -n /opt/fastvpnrelay/deploy.sh "$DIR" "$SHA"

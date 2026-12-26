@@ -1,0 +1,46 @@
+# FastVPN public relay configuration (no secrets in this file)
+# Installed at /etc/fastvpnrelay/config.toml on orangevps.
+
+# Public HTTPS proxy (TLS terminated by rustls using Caddy-managed certificate).
+# Clients connect with: HTTPS_PROXY=https://relay.asepharyana.my.id:18443
+public_listen = "0.0.0.0:18443"
+
+# Loopback-only plain HTTP proxy, useful for local tools and tests.
+local_listen = "127.0.0.1:18890"
+
+# Loopback-only admin/health API (/health, /status, /metrics, POST /rotate).
+admin_listen = "127.0.0.1:18900"
+
+# Local FastVPN egress proxy (Gluetun); VPN credentials stay inside its container.
+upstream = "127.0.0.1:18888"
+
+# Optional upstream proxy auth — prefer FASTVPNRELAY_UPSTREAM_USER/PASS env vars
+# so no credential ever lands in this file. Never exposed to public clients.
+
+# VPN watchdog sidecar (loopback only).
+rotate_url = "http://127.0.0.1:18889/rotate"
+status_url = "http://127.0.0.1:18889/status"
+
+# Certificates issued/renewed by Caddy for relay.asepharyana.my.id;
+# the relay hot-reloads them when the files change.
+tls_cert = "/var/lib/caddy/data/caddy/certificates/acme-v02.api.letsencrypt.org-directory/relay.asepharyana.my.id/relay.asepharyana.my.id.crt"
+tls_key = "/var/lib/caddy/data/caddy/certificates/acme-v02.api.letsencrypt.org-directory/relay.asepharyana.my.id/relay.asepharyana.my.id.key"
+
+tokens_file = "/etc/fastvpnrelay/tokens.json"
+admin_token_file = "/etc/fastvpnrelay/admin.token"
+
+default_rpm = 60
+default_max_concurrent = 16
+max_header_bytes = 65536
+connect_timeout_secs = 15
+upstream_connect_timeout_secs = 12
+max_concurrent_connections = 512
+
+# Auto-rotate the VPN exit when upstream CONNECT fails with 429/5xx
+# (rate-limited by rotate_cooldown_secs and deduplicated in-flight).
+auto_rotate = false
+rotate_cooldown_secs = 20
+
+# Default denied ports (all private/loopback/link-local/metadata IPs are always blocked).
+blocked_ports = [22, 23, 25, 110, 143, 465, 587, 993, 995, 3306, 5432, 6379]
+allow_private_targets = false
