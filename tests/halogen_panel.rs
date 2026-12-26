@@ -38,6 +38,19 @@ async fn generate_key_action_creates_a_hashed_key(app: Application) -> laravel::
 }
 
 #[laravel::test]
+async fn panel_assets_follow_the_https_scheme(app: Application) {
+    // The TLS listener in src/proxy/serve.rs terminates HTTPS and passes
+    // X-Forwarded-Proto: https to Laravel; generated asset URLs must be https.
+    let response = app.get("/admin/login").header("x-forwarded-proto", "https").await;
+    response.assert_ok();
+    let html = response.text();
+    assert!(
+        html.contains("https://") && !html.contains("http://"),
+        "panel HTML must only link https:// assets"
+    );
+}
+
+#[laravel::test]
 async fn unverified_user_cannot_open_panel(app: Application) -> laravel::Result<()> {
     let user = User::factory().unverified().create().await?;
     let response = app.get("/admin").acting_as(&user).await;
