@@ -14,11 +14,11 @@ use crate::models::{RelayKey, RelayUsage};
 use crate::proxy::auth::{KeyRecord, KeyStore, TokenFile};
 use crate::proxy::config::Config;
 use crate::proxy::relay::Metrics;
-use crate::proxy::rotation::Rotator;
+use crate::proxy::vpn::EgressDialer;
 
 static CONFIG: OnceLock<Arc<Config>> = OnceLock::new();
 static KEYSTORE: OnceLock<Arc<KeyStore>> = OnceLock::new();
-static ROTATOR: OnceLock<Arc<Rotator>> = OnceLock::new();
+static VPN: OnceLock<Arc<dyn EgressDialer>> = OnceLock::new();
 static METRICS: OnceLock<Arc<Metrics>> = OnceLock::new();
 static CONTEXT: OnceLock<laravel::context::Context> = OnceLock::new();
 
@@ -34,10 +34,10 @@ pub fn set_metrics(metrics: Arc<Metrics>) {
     let _ = METRICS.set(metrics);
 }
 
-pub fn init(cfg: Arc<Config>, keys: Arc<KeyStore>, rotator: Arc<Rotator>) {
+pub fn init(cfg: Arc<Config>, keys: Arc<KeyStore>, vpn: Arc<dyn EgressDialer>) {
     set_config(cfg);
     let _ = KEYSTORE.set(keys);
-    let _ = ROTATOR.set(rotator);
+    let _ = VPN.set(vpn);
 }
 
 pub fn config() -> Option<&'static Arc<Config>> {
@@ -48,8 +48,8 @@ pub fn keystore() -> Option<&'static Arc<KeyStore>> {
     KEYSTORE.get()
 }
 
-pub fn rotator() -> Option<&'static Arc<Rotator>> {
-    ROTATOR.get()
+pub fn vpn() -> Option<&'static Arc<dyn EgressDialer>> {
+    VPN.get()
 }
 
 pub fn metrics() -> Option<&'static Arc<Metrics>> {

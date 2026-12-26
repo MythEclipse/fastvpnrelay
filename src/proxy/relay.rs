@@ -8,7 +8,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail};
-use base64::Engine as _;
 use serde_json::json;
 use socket2::{SockRef, TcpKeepalive};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -19,8 +18,8 @@ use tokio_rustls::TlsAcceptor;
 use crate::proxy::auth::{AuthError, KeyStore, extract_token};
 use crate::proxy::config::Config;
 use crate::proxy::db_sync::{self, UsageRecord};
-use crate::proxy::policy::{PolicyError, Target, ip_authority};
-use crate::proxy::rotation::Rotator;
+use crate::proxy::policy::{PolicyError, Target};
+use crate::proxy::vpn::{EgressDialer, VpnStream};
 
 const COPY_BUF: usize = 65_536;
 
@@ -195,7 +194,7 @@ impl ClientAuth {
 pub struct Relay {
     pub cfg: Arc<Config>,
     pub keys: Arc<KeyStore>,
-    pub rotator: Arc<Rotator>,
+    pub vpn: Arc<dyn EgressDialer>,
     pub metrics: Arc<Metrics>,
     global: Arc<Semaphore>,
     public_limiter: Arc<BandwidthLimiter>,
@@ -203,7 +202,7 @@ pub struct Relay {
 }
 
 impl Relay {
-    pub fn new(cfg: Config, keys: Arc<KeyStore>, rotator: Arc<Rotator>) -> Arc<Self> {
+    pub fn new(cfg: Config, keys: Arc<KeyStore>, vpn: Arc<dyn EgressDialer>) -> Arc<Self> {
         let tls = TlsState::new(cfg.tls_cert.clone(), cfg.tls_key.clone());
         let public_limiter = Arc::new(BandwidthLimiter::new(cfg.public_bandwidth_bytes_per_sec));
         Arc::new(Self {
@@ -211,7 +210,7 @@ impl Relay {
             public_limiter,
             cfg: Arc::new(cfg),
             keys,
-            rotator,
+            vpn,
             metrics: Arc::new(Metrics::default()),
             tls,
         })
@@ -455,62 +454,41 @@ impl Relay {
 
         // Wait briefly if a VPN exit rotation is currently in flight so new
         // tunnels land smoothly on the fresh exit IP instead of failing 502.
-        self.rotator.wait_if_rotating().await;
+        self.vpn.wait_if_rotating().await;
 
         let max_attempts = 3usize;
         let backoffs_ms = [300u64, 1_000u64];
-        let mut selected: Option<(TcpStream, Vec<u8>, usize, u16, std::net::IpAddr)> = None;
+        let mut selected: Option<(VpnStream, std::net::IpAddr)> = None;
         let mut last_err: Option<anyhow::Error> = None;
 
         for attempt in 0..max_attempts {
             let ip = ips[attempt % ips.len()];
-            let authority = ip_authority(ip, target.port);
-            match self.connect_upstream_tunnel(&authority).await {
-                Ok((u, bytes, end, code)) if code == 200 => {
-                    selected = Some((u, bytes, end, code, ip));
-                    break;
-                }
-                Ok((u, bytes, end, code)) if (code == 502 || code == 503) && attempt + 1 < max_attempts => {
-                    tracing::debug!(%peer, key = %auth.key_name(), host = %target.host, attempt, status = code, "retrying upstream CONNECT");
-                    drop((u, bytes, end));
-                    self.rotator.wait_if_rotating().await;
-                    tokio::time::sleep(Duration::from_millis(backoffs_ms[attempt])).await;
-                }
-                Ok((u, bytes, end, code)) => {
-                    selected = Some((u, bytes, end, code, ip));
+            let dest = SocketAddr::new(ip, target.port);
+            match self.vpn.dial(dest).await {
+                Ok(stream) => {
+                    selected = Some((stream, ip));
                     break;
                 }
                 Err(err) => {
                     last_err = Some(err);
                     if attempt + 1 < max_attempts {
-                        self.rotator.wait_if_rotating().await;
+                        self.vpn.wait_if_rotating().await;
                         tokio::time::sleep(Duration::from_millis(backoffs_ms[attempt])).await;
                     }
                 }
             }
         }
 
-        let Some((mut upstream, resp_bytes, resp_end, status, ip)) = selected else {
-            let err = last_err.unwrap_or_else(|| anyhow::anyhow!("upstream dial failed"));
+        let Some((mut upstream, ip)) = selected else {
+            let err = last_err.unwrap_or_else(|| anyhow::anyhow!("VPN tunnel dial failed"));
             Metrics::inc(&self.metrics.upstream_errors);
-            tracing::warn!(%peer, key = %auth.key_name(), host = %target.host, error = %err, "upstream dial failed");
+            tracing::warn!(%peer, key = %auth.key_name(), host = %target.host, error = %err, "VPN tunnel dial failed");
             self.log_usage(&auth, &method, &target, Some("upstream_dial_failed"), 0, 0)
                 .await;
             self.maybe_rotate(err.to_string()).await;
             let _ = write_simple(client, 502, "Bad Gateway").await;
             return Ok(());
         };
-        if status != 200 {
-            Metrics::inc(&self.metrics.upstream_errors);
-            tracing::warn!(%peer, key = %auth.key_name(), host = %target.host, status, "upstream CONNECT rejected");
-            self.log_usage(&auth, &method, &target, Some("upstream_rejected"), 0, 0)
-                .await;
-            if status == 429 || status >= 500 || status == 407 {
-                self.maybe_rotate(format!("upstream_connect_{status}")).await;
-            }
-            let _ = write_simple(client, if status == 429 { 429 } else { 502 }, "Bad Gateway").await;
-            return Ok(());
-        }
 
         Metrics::inc(&self.metrics.allowed);
         tracing::info!(
@@ -520,12 +498,13 @@ impl Relay {
             host = %target.host,
             port = target.port,
             resolved = %ip,
+            protocol = self.vpn.protocol(),
             tls = _is_tls,
             "tunnel opened"
         );
 
         let client_leftover = bytes[head_end..].to_vec();
-        let upstream_leftover = resp_bytes[resp_end..].to_vec();
+        let upstream_leftover = Vec::new();
         let setup_timeout = Duration::from_secs(self.cfg.connect_timeout_secs);
         if is_connect {
             tokio::time::timeout(setup_timeout, async {
@@ -631,57 +610,13 @@ impl Relay {
         .await;
     }
 
-    async fn connect_upstream_tunnel(&self, authority: &str) -> Result<(TcpStream, Vec<u8>, usize, u16)> {
-        let timeout = Duration::from_secs(self.cfg.upstream_connect_timeout_secs);
-        tokio::time::timeout(timeout, async {
-            let mut upstream = self.dial_upstream().await?;
-            let connect_head = self.upstream_connect_head(authority);
-            upstream.write_all(connect_head.as_bytes()).await?;
-            upstream.flush().await?;
-            let (resp_bytes, resp_end) = read_head(&mut upstream, 8192).await?;
-            let mut resp_hdrs = [httparse::EMPTY_HEADER; 64];
-            let mut response = httparse::Response::new(&mut resp_hdrs);
-            let status = match response.parse(&resp_bytes[..resp_end]) {
-                Ok(httparse::Status::Complete(_)) => response.code.unwrap_or(502),
-                _ => 502,
-            };
-            Ok((upstream, resp_bytes, resp_end, status))
-        })
-        .await
-        .context("upstream proxy CONNECT timeout")?
-    }
-
-    async fn dial_upstream(&self) -> Result<TcpStream> {
-        let stream = tokio::time::timeout(
-            Duration::from_secs(self.cfg.upstream_connect_timeout_secs),
-            TcpStream::connect(self.cfg.upstream),
-        )
-        .await
-        .context("upstream proxy connect timeout")?
-        .with_context(|| format!("connecting to upstream {}", self.cfg.upstream))?;
-        configure_stream(&stream);
-        Ok(stream)
-    }
-
-    fn upstream_connect_head(&self, authority: &str) -> String {
-        let mut head = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
-        if let Some((user, pass)) = &self.cfg.upstream_auth {
-            let token = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
-            head.push_str("Proxy-Authorization: Basic ");
-            head.push_str(&token);
-            head.push_str("\r\n");
-        }
-        head.push_str("\r\n");
-        head
-    }
-
     async fn maybe_rotate(&self, reason: String) {
         if !self.cfg.auto_rotate {
             return;
         }
-        let rotator = Arc::clone(&self.rotator);
+        let vpn = Arc::clone(&self.vpn);
         tokio::spawn(async move {
-            if let Err(err) = rotator.rotate(&reason, false).await {
+            if let Err(err) = vpn.rotate(&reason, false).await {
                 tracing::debug!(error = %err, "auto rotation skipped/failed");
             }
         });

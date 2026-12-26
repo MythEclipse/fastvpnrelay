@@ -172,26 +172,24 @@ pub async fn status(request: Request) -> laravel::Result<(StatusCode, HeaderMap,
         }
     }
 
-    let Some(rotator) = db_sync::rotator() else {
+    let Some(vpn) = db_sync::vpn() else {
         return Ok(json_response(
             StatusCode::SERVICE_UNAVAILABLE,
-            json!({ "ok": false, "error": "watchdog unavailable" }),
+            json!({ "ok": false, "error": "native VPN engine unavailable" }),
         ));
     };
 
-    let watchdog = tokio::time::timeout(Duration::from_secs(4), rotator.status())
-        .await
-        .ok()
-        .and_then(Result::ok);
+    let vpn_status = tokio::time::timeout(Duration::from_secs(4), vpn.status()).await.ok();
 
     Ok(json_response(
         StatusCode::OK,
         json!({
             "ok": true,
             "key": caller,
-            "cooldown_secs": rotator.cooldown_secs(),
-            "auto_rotate": rotator.auto_rotate_enabled(),
-            "watchdog": watchdog,
+            "protocol": vpn.protocol(),
+            "cooldown_secs": vpn.cooldown_secs(),
+            "auto_rotate": vpn.auto_rotate_enabled(),
+            "watchdog": vpn_status,
         }),
     ))
 }
@@ -229,30 +227,28 @@ pub async fn store(request: Request) -> laravel::Result<(StatusCode, HeaderMap, 
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| format!("api:{caller}"));
 
-    let Some(rotator) = db_sync::rotator() else {
+    let Some(vpn) = db_sync::vpn() else {
         return Ok(json_response(
             StatusCode::SERVICE_UNAVAILABLE,
-            json!({ "ok": false, "error": "watchdog unavailable" }),
+            json!({ "ok": false, "error": "native VPN engine unavailable" }),
         ));
     };
 
-    match rotator.rotate_manual(&reason, false).await {
+    match vpn.rotate_manual(&reason, false).await {
         Ok(rotated) => {
-            let watchdog = tokio::time::timeout(Duration::from_secs(4), rotator.status())
-                .await
-                .ok()
-                .and_then(Result::ok);
-            let profile = watchdog.as_ref().and_then(|w| w.get("profile")).cloned();
-            let exit_ip = watchdog.as_ref().and_then(|w| w.get("exit_ip")).cloned();
+            let vpn_status = tokio::time::timeout(Duration::from_secs(4), vpn.status()).await.ok();
+            let profile = vpn_status.as_ref().and_then(|w| w.get("profile")).cloned();
+            let exit_ip = vpn_status.as_ref().and_then(|w| w.get("exit_ip")).cloned();
             Ok(json_response(
                 StatusCode::OK,
                 json!({
                     "ok": true,
                     "rotated": rotated,
-                    "cooldown_secs": rotator.cooldown_secs(),
+                    "protocol": vpn.protocol(),
+                    "cooldown_secs": vpn.cooldown_secs(),
                     "profile": profile,
                     "exit_ip": exit_ip,
-                    "watchdog": watchdog,
+                    "watchdog": vpn_status,
                 }),
             ))
         }

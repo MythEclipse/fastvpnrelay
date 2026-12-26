@@ -271,16 +271,13 @@ pub async fn stats(Authenticated(user): Authenticated<User>, request: Request) -
         None => (true, 524_288),
     };
 
-    let (cooldown_secs, auto_rotate) = match db_sync::rotator() {
-        Some(r) => (r.cooldown_secs(), r.auto_rotate_enabled()),
+    let (cooldown_secs, auto_rotate) = match db_sync::vpn() {
+        Some(v) => (v.cooldown_secs(), v.auto_rotate_enabled()),
         None => (20, false),
     };
 
-    let watchdog = match db_sync::rotator() {
-        Some(rotator) => tokio::time::timeout(Duration::from_secs(2), rotator.status())
-            .await
-            .ok()
-            .and_then(Result::ok),
+    let watchdog = match db_sync::vpn() {
+        Some(vpn) => tokio::time::timeout(Duration::from_secs(2), vpn.status()).await.ok(),
         None => None,
     };
 
@@ -337,19 +334,16 @@ pub async fn rotate_vpn(Authenticated(user): Authenticated<User>, request: Reque
         })
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "halogen-panel".to_owned());
-    let Some(rotator) = db_sync::rotator() else {
+    let Some(vpn) = db_sync::vpn() else {
         return Ok(Json(json!({
             "ok": false,
             "rotated": false,
-            "message": "Watchdog is not running.",
+            "message": "Native VPN engine is not running.",
         })));
     };
-    match rotator.rotate_manual(&reason, true).await {
+    match vpn.rotate_manual(&reason, true).await {
         Ok(true) => {
-            let watchdog = tokio::time::timeout(Duration::from_secs(4), rotator.status())
-                .await
-                .ok()
-                .and_then(Result::ok);
+            let watchdog = tokio::time::timeout(Duration::from_secs(4), vpn.status()).await.ok();
             let exit_ip = watchdog.as_ref().and_then(|w| w.get("exit_ip")).and_then(Value::as_str);
             let profile = watchdog.as_ref().and_then(|w| w.get("profile")).and_then(Value::as_str);
             let message = match (exit_ip, profile) {

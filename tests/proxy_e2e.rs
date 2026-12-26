@@ -1,12 +1,16 @@
+use std::future::Future;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use app::proxy::auth::{KeyStore, RateConfig, create_key, revoke_key};
-use app::proxy::config::Config;
+use app::proxy::config::{Config, VpnProtocol};
 use app::proxy::relay::{Relay, bind};
-use app::proxy::rotation::Rotator;
+use app::proxy::vpn::{EgressDialer, VpnStream};
 use base64::Engine as _;
+use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -20,15 +24,18 @@ fn temp_dir(tag: &str) -> PathBuf {
     dir
 }
 
-fn test_config(upstream: std::net::SocketAddr, tokens: &Path, allow_private: bool) -> Config {
+fn test_config(tokens: &Path, allow_private: bool) -> Config {
     Config {
         public_listen: "0.0.0.0:0".parse().unwrap(),
         local_listen: "127.0.0.1:0".parse().unwrap(),
         admin_listen: "127.0.0.1:0".parse().unwrap(),
-        upstream,
-        upstream_auth: None,
-        rotate_url: "http://127.0.0.1:18889/rotate".into(),
-        status_url: "http://127.0.0.1:18889/status".into(),
+        vpn_protocol: VpnProtocol::OpenVpn,
+        vpn_profiles_dir: tokens.parent().unwrap().to_path_buf(),
+        vpn_profile: None,
+        vpn_auth_file: None,
+        vpn_credentials: None,
+        vpn_mtu: None,
+        vpn_connect_timeout_secs: 5,
         tls_cert: PathBuf::from("/nonexistent.crt"),
         tls_key: PathBuf::from("/nonexistent.key"),
         tokens_file: tokens.to_path_buf(),
@@ -37,7 +44,7 @@ fn test_config(upstream: std::net::SocketAddr, tokens: &Path, allow_private: boo
         default_max_concurrent: 16,
         max_header_bytes: 65_536,
         connect_timeout_secs: 10,
-        upstream_connect_timeout_secs: 10,
+        tunnel_connect_timeout_secs: 10,
         idle_timeout_secs: 300,
         auto_rotate: false,
         rotate_cooldown_secs: 20,
@@ -50,49 +57,48 @@ fn test_config(upstream: std::net::SocketAddr, tokens: &Path, allow_private: boo
     }
 }
 
-/// Minimal HTTP CONNECT proxy that stands in for Gluetun on :18888.
-async fn spawn_fake_upstream() -> std::net::SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut client, _)) = listener.accept().await else {
-                break;
-            };
-            tokio::spawn(async move {
-                let mut buf = Vec::new();
-                let mut chunk = [0u8; 1024];
-                let head_end = loop {
-                    if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                        break p + 4;
-                    }
-                    let n = client.read(&mut chunk).await.unwrap_or(0);
-                    if n == 0 {
-                        return;
-                    }
-                    buf.extend_from_slice(&chunk[..n]);
-                };
-                let head = String::from_utf8_lossy(&buf[..head_end]);
-                let target = head
-                    .lines()
-                    .next()
-                    .unwrap_or("")
-                    .split_whitespace()
-                    .nth(1)
-                    .unwrap_or("");
-                let Ok(mut upstream) = TcpStream::connect(target).await else {
-                    let _ = client
-                        .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
-                        .await;
-                    return;
-                };
-                let _ = client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await;
-                let _ = upstream.write_all(&buf[head_end..]).await;
-                let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
-            });
-        }
-    });
-    addr
+/// In-process dialer standing in for the native VPN userspace netstack in E2E tests.
+struct LoopbackTestDialer;
+
+impl EgressDialer for LoopbackTestDialer {
+    fn dial(&self, target: SocketAddr) -> Pin<Box<dyn Future<Output = anyhow::Result<VpnStream>> + Send + '_>> {
+        Box::pin(async move {
+            let stream = TcpStream::connect(target).await?;
+            Ok(Box::new(stream) as VpnStream)
+        })
+    }
+
+    fn wait_if_rotating(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async {})
+    }
+
+    fn rotate(&self, _reason: &str, _force: bool) -> Pin<Box<dyn Future<Output = anyhow::Result<bool>> + Send + '_>> {
+        Box::pin(async { Ok(false) })
+    }
+
+    fn rotate_manual(
+        &self,
+        _reason: &str,
+        _bypass_cooldown: bool,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<bool>> + Send + '_>> {
+        Box::pin(async { Ok(false) })
+    }
+
+    fn status(&self) -> Pin<Box<dyn Future<Output = serde_json::Value> + Send + '_>> {
+        Box::pin(async { json!({ "healthy": true, "protocol": "test" }) })
+    }
+
+    fn cooldown_secs(&self) -> u64 {
+        5
+    }
+
+    fn auto_rotate_enabled(&self) -> bool {
+        false
+    }
+
+    fn protocol(&self) -> &'static str {
+        "test"
+    }
 }
 
 /// Raw TCP echo server (uppercases input) for verifying CONNECT tunnels.
@@ -162,6 +168,14 @@ async fn spawn_http_server() -> std::net::SocketAddr {
 }
 
 async fn start_relay(cfg: Config, rpm: Option<u32>) -> (std::net::SocketAddr, String, Arc<Relay>) {
+    start_relay_with_dialer(cfg, rpm, Arc::new(LoopbackTestDialer)).await
+}
+
+async fn start_relay_with_dialer(
+    cfg: Config,
+    rpm: Option<u32>,
+    dialer: Arc<dyn EgressDialer>,
+) -> (std::net::SocketAddr, String, Arc<Relay>) {
     let token = create_key(&cfg.tokens_file, "client", rpm, None).unwrap();
     let keys = KeyStore::load(
         cfg.tokens_file.clone(),
@@ -171,8 +185,7 @@ async fn start_relay(cfg: Config, rpm: Option<u32>) -> (std::net::SocketAddr, St
         },
     )
     .unwrap();
-    let rotator = Arc::new(Rotator::new(cfg.rotate_url.clone(), cfg.status_url.clone(), false, 20));
-    let relay = Relay::new(cfg, keys, rotator);
+    let relay = Relay::new(cfg, keys, dialer);
     let listener = bind(&"127.0.0.1:0".parse().unwrap()).await.unwrap();
     let addr = listener.local_addr().unwrap();
     let r = Arc::clone(&relay);
@@ -190,10 +203,8 @@ async fn send_and_read(addr: std::net::SocketAddr, req: &str) -> String {
 
 #[tokio::test]
 async fn connect_requires_auth_and_tunnels_raw_bytes() {
-    let upstream = spawn_fake_upstream().await;
     let echo = spawn_echo_server().await;
-    let (relay_addr, token, _relay) =
-        start_relay(test_config(upstream, &temp_dir("t1").join("tokens.json"), true), None).await;
+    let (relay_addr, token, _relay) = start_relay(test_config(&temp_dir("t1").join("tokens.json"), true), None).await;
 
     let no_auth = send_and_read(
         relay_addr,
@@ -227,10 +238,8 @@ async fn connect_requires_auth_and_tunnels_raw_bytes() {
 
 #[tokio::test]
 async fn absolute_uri_http_is_rewritten_and_proxy_headers_stripped() {
-    let upstream = spawn_fake_upstream().await;
     let http = spawn_http_server().await;
-    let (relay_addr, token, _relay) =
-        start_relay(test_config(upstream, &temp_dir("t2").join("tokens.json"), true), None).await;
+    let (relay_addr, token, _relay) = start_relay(test_config(&temp_dir("t2").join("tokens.json"), true), None).await;
 
     let req = format!(
         "GET http://127.0.0.1:{}/hello?q=1 HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nProxy-Authorization: Bearer {token}\r\nProxy-Connection: keep-alive\r\nConnection: close\r\n\r\n",
@@ -246,10 +255,8 @@ async fn absolute_uri_http_is_rewritten_and_proxy_headers_stripped() {
 
 #[tokio::test]
 async fn private_targets_are_blocked_by_default() {
-    let upstream = spawn_fake_upstream().await;
     let echo = spawn_echo_server().await;
-    let (relay_addr, token, _relay) =
-        start_relay(test_config(upstream, &temp_dir("t3").join("tokens.json"), false), None).await;
+    let (relay_addr, token, _relay) = start_relay(test_config(&temp_dir("t3").join("tokens.json"), false), None).await;
 
     let req = format!(
         "CONNECT 127.0.0.1:{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nProxy-Authorization: Bearer {token}\r\n\r\n",
@@ -262,12 +269,11 @@ async fn private_targets_are_blocked_by_default() {
 
 #[tokio::test]
 async fn rate_limit_and_hot_revocation() {
-    let upstream = spawn_fake_upstream().await;
     let echo = spawn_echo_server().await;
     let dir = temp_dir("t4");
     let tokens = dir.join("tokens.json");
     let (relay_addr, token, relay) = {
-        let cfg = test_config(upstream, &tokens, true);
+        let cfg = test_config(&tokens, true);
         let token = create_key(&tokens, "client", Some(1), None).unwrap();
         let keys = KeyStore::load(
             tokens.clone(),
@@ -277,8 +283,7 @@ async fn rate_limit_and_hot_revocation() {
             },
         )
         .unwrap();
-        let rotator = Arc::new(Rotator::new(cfg.rotate_url.clone(), cfg.status_url.clone(), false, 20));
-        let relay = Relay::new(cfg, keys, rotator);
+        let relay = Relay::new(cfg, keys, Arc::new(LoopbackTestDialer));
         let listener = bind(&"127.0.0.1:0".parse().unwrap()).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let r = Arc::clone(&relay);
@@ -304,9 +309,8 @@ async fn rate_limit_and_hot_revocation() {
 
 #[tokio::test]
 async fn public_no_auth_works_with_global_bandwidth_limit_and_auth_is_unlimited() {
-    let upstream = spawn_fake_upstream().await;
     let echo = spawn_echo_server().await;
-    let mut cfg = test_config(upstream, &temp_dir("t5").join("tokens.json"), true);
+    let mut cfg = test_config(&temp_dir("t5").join("tokens.json"), true);
     cfg.public_no_auth = true;
     // Set a low global bandwidth cap so public traffic can be verified as allowed,
     // while invalid tokens are still rejected with 407.
@@ -362,9 +366,8 @@ async fn public_no_auth_works_with_global_bandwidth_limit_and_auth_is_unlimited(
 
 #[tokio::test]
 async fn long_lived_tunnel_survives_past_connect_timeout() {
-    let upstream = spawn_fake_upstream().await;
     let echo = spawn_echo_server().await;
-    let mut cfg = test_config(upstream, &temp_dir("t6").join("tokens.json"), true);
+    let mut cfg = test_config(&temp_dir("t6").join("tokens.json"), true);
     cfg.connect_timeout_secs = 1;
     cfg.idle_timeout_secs = 5;
     let (relay_addr, token, _relay) = start_relay(cfg, None).await;
@@ -398,9 +401,8 @@ async fn long_lived_tunnel_survives_past_connect_timeout() {
 
 #[tokio::test]
 async fn idle_tunnel_closes_after_idle_timeout() {
-    let upstream = spawn_fake_upstream().await;
     let echo = spawn_echo_server().await;
-    let mut cfg = test_config(upstream, &temp_dir("t7").join("tokens.json"), true);
+    let mut cfg = test_config(&temp_dir("t7").join("tokens.json"), true);
     cfg.idle_timeout_secs = 1;
     let (relay_addr, token, relay) = start_relay(cfg, None).await;
 
@@ -425,22 +427,52 @@ async fn idle_tunnel_closes_after_idle_timeout() {
     assert_eq!(relay.metrics.active.load(Ordering::Relaxed), 0);
 }
 
-#[tokio::test]
-async fn stalled_upstream_connect_times_out_with_502() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let stalled_upstream = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let mut sockets = Vec::new();
-        while let Ok((s, _)) = listener.accept().await {
-            // Keep accepted sockets open without ever sending a CONNECT response.
-            sockets.push(s);
-        }
-    });
+struct FailingTestDialer;
 
+impl EgressDialer for FailingTestDialer {
+    fn dial(&self, _target: SocketAddr) -> Pin<Box<dyn Future<Output = anyhow::Result<VpnStream>> + Send + '_>> {
+        Box::pin(async { Err(anyhow::anyhow!("VPN tunnel is not connected")) })
+    }
+
+    fn wait_if_rotating(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async {})
+    }
+
+    fn rotate(&self, _reason: &str, _force: bool) -> Pin<Box<dyn Future<Output = anyhow::Result<bool>> + Send + '_>> {
+        Box::pin(async { Ok(false) })
+    }
+
+    fn rotate_manual(
+        &self,
+        _reason: &str,
+        _bypass_cooldown: bool,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<bool>> + Send + '_>> {
+        Box::pin(async { Ok(false) })
+    }
+
+    fn status(&self) -> Pin<Box<dyn Future<Output = serde_json::Value> + Send + '_>> {
+        Box::pin(async { json!({ "healthy": false, "protocol": "test" }) })
+    }
+
+    fn cooldown_secs(&self) -> u64 {
+        5
+    }
+
+    fn auto_rotate_enabled(&self) -> bool {
+        false
+    }
+
+    fn protocol(&self) -> &'static str {
+        "test"
+    }
+}
+
+#[tokio::test]
+async fn failing_vpn_dial_returns_502() {
     let echo = spawn_echo_server().await;
-    let mut cfg = test_config(stalled_upstream, &temp_dir("t8").join("tokens.json"), true);
-    cfg.upstream_connect_timeout_secs = 1;
-    let (relay_addr, token, _relay) = start_relay(cfg, None).await;
+    let mut cfg = test_config(&temp_dir("t8").join("tokens.json"), true);
+    cfg.tunnel_connect_timeout_secs = 1;
+    let (relay_addr, token, _relay) = start_relay_with_dialer(cfg, None, Arc::new(FailingTestDialer)).await;
 
     let started = std::time::Instant::now();
     let req = format!(
@@ -453,6 +485,6 @@ async fn stalled_upstream_connect_times_out_with_502() {
     assert!(resp.starts_with("HTTP/1.1 502"), "got {resp}");
     assert!(
         elapsed < std::time::Duration::from_secs(8),
-        "expected prompt 502 on stalled upstream, took {elapsed:?}"
+        "expected prompt 502 on failing VPN dial, took {elapsed:?}"
     );
 }

@@ -66,9 +66,9 @@ export function RelayTopologyCard({ totals, watchdog }: RelayTopologyCardProps) 
                         <Shield className="size-4" />
                     </div>
                     <div className="min-w-0">
-                        <p className="truncate text-xs font-semibold text-text-main">Gluetun VPN Exit</p>
+                        <p className="truncate text-xs font-semibold text-text-main">Native Rust VPN Exit</p>
                         <p className="truncate font-mono text-[11px] text-text-muted">
-                            {exitIp ? `${exitIp}${country ? ` (${country})` : ''}` : 'Loopback :18888'}
+                            {exitIp ? `${exitIp}${country ? ` (${country})` : ''}` : 'Pure Rust Tunnel'}
                         </p>
                     </div>
                 </div>

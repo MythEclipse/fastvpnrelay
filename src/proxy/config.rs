@@ -1,8 +1,8 @@
-//! Configuration for the FastVPN public relay.
+//! Configuration for the FastVPN public relay (pure native Rust VPN egress).
 //!
-//! Credentials never live in this file: the relay authenticates clients with
-//! hashed API keys (`tokens.json`) and connects to a loopback-only upstream
-//! proxy that holds the VPN login inside its own container.
+//! No external Gluetun container or watchdog sidecar is used. Both OpenVPN
+//! (`.ovpn`) and WireGuard (`.conf`) are executed in-process in pure Rust over
+//! a shared `smoltcp` userspace TCP/IP stack.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -13,13 +13,30 @@ use serde::Deserialize;
 pub const DEFAULT_PUBLIC_LISTEN: &str = "0.0.0.0:18443";
 pub const DEFAULT_LOCAL_LISTEN: &str = "127.0.0.1:18890";
 pub const DEFAULT_ADMIN_LISTEN: &str = "127.0.0.1:18900";
-pub const DEFAULT_UPSTREAM: &str = "127.0.0.1:18888";
-pub const DEFAULT_ROTATE_URL: &str = "http://127.0.0.1:18889/rotate";
-pub const DEFAULT_STATUS_URL: &str = "http://127.0.0.1:18889/status";
+pub const DEFAULT_VPN_PROFILES_DIR: &str = "/etc/fastvpnrelay/profiles";
+pub const DEFAULT_VPN_AUTH_FILE: &str = "/etc/fastvpnrelay/vpn.auth";
 pub const DEFAULT_TOKENS_FILE: &str = "/etc/fastvpnrelay/tokens.json";
 pub const DEFAULT_ADMIN_TOKEN_FILE: &str = "/etc/fastvpnrelay/admin.token";
 pub const DEFAULT_CERT: &str = "/var/lib/caddy/data/caddy/certificates/acme-v02.api.letsencrypt.org-directory/relay.asepharyana.my.id/relay.asepharyana.my.id.crt";
 pub const DEFAULT_KEY: &str = "/var/lib/caddy/data/caddy/certificates/acme-v02.api.letsencrypt.org-directory/relay.asepharyana.my.id/relay.asepharyana.my.id.key";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum VpnProtocol {
+    #[default]
+    OpenVpn,
+    WireGuard,
+}
+
+impl VpnProtocol {
+    fn from_str_lossy(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "openvpn" | "ovpn" => Ok(Self::OpenVpn),
+            "wireguard" | "wg" => Ok(Self::WireGuard),
+            other => anyhow::bail!("invalid vpn_protocol '{other}' (expected 'openvpn' or 'wireguard')"),
+        }
+    }
+}
 
 /// Server configuration, loaded from TOML with environment overrides.
 #[derive(Clone, Debug)]
@@ -27,12 +44,15 @@ pub struct Config {
     pub public_listen: SocketAddr,
     pub local_listen: SocketAddr,
     pub admin_listen: SocketAddr,
-    pub upstream: SocketAddr,
-    /// Optional credentials for the upstream proxy; only injected on the
-    /// loopback hop, never accepted from or disclosed to public clients.
-    pub upstream_auth: Option<(String, String)>,
-    pub rotate_url: String,
-    pub status_url: String,
+    pub vpn_protocol: VpnProtocol,
+    pub vpn_profiles_dir: PathBuf,
+    pub vpn_profile: Option<String>,
+    pub vpn_auth_file: Option<PathBuf>,
+    /// Optional OpenVPN credentials loaded from env (`FASTVPNRELAY_VPN_USER`/`PASS`)
+    /// or `vpn_auth_file` (two-line file: username, password). Never exposed to clients.
+    pub vpn_credentials: Option<(String, String)>,
+    pub vpn_mtu: Option<usize>,
+    pub vpn_connect_timeout_secs: u64,
     pub tls_cert: PathBuf,
     pub tls_key: PathBuf,
     pub tokens_file: PathBuf,
@@ -41,7 +61,7 @@ pub struct Config {
     pub default_max_concurrent: usize,
     pub max_header_bytes: usize,
     pub connect_timeout_secs: u64,
-    pub upstream_connect_timeout_secs: u64,
+    pub tunnel_connect_timeout_secs: u64,
     pub idle_timeout_secs: u64,
     pub auto_rotate: bool,
     pub rotate_cooldown_secs: u64,
@@ -61,9 +81,12 @@ struct ConfigFile {
     public_listen: Option<String>,
     local_listen: Option<String>,
     admin_listen: Option<String>,
-    upstream: Option<String>,
-    rotate_url: Option<String>,
-    status_url: Option<String>,
+    vpn_protocol: Option<VpnProtocol>,
+    vpn_profiles_dir: Option<PathBuf>,
+    vpn_profile: Option<String>,
+    vpn_auth_file: Option<PathBuf>,
+    vpn_mtu: Option<usize>,
+    vpn_connect_timeout_secs: Option<u64>,
     tls_cert: Option<PathBuf>,
     tls_key: Option<PathBuf>,
     tokens_file: Option<PathBuf>,
@@ -72,7 +95,7 @@ struct ConfigFile {
     default_max_concurrent: Option<usize>,
     max_header_bytes: Option<usize>,
     connect_timeout_secs: Option<u64>,
-    upstream_connect_timeout_secs: Option<u64>,
+    tunnel_connect_timeout_secs: Option<u64>,
     idle_timeout_secs: Option<u64>,
     auto_rotate: Option<bool>,
     rotate_cooldown_secs: Option<u64>,
@@ -97,13 +120,16 @@ impl Config {
             None => ConfigFile::default(),
         };
 
-        let upstream_auth = match (
-            std::env::var("FASTVPNRELAY_UPSTREAM_USER").ok(),
-            std::env::var("FASTVPNRELAY_UPSTREAM_PASS").ok(),
-        ) {
-            (Some(user), Some(pass)) if !user.is_empty() && !pass.is_empty() => Some((user, pass)),
-            _ => None,
+        let vpn_protocol = match std::env::var("FASTVPNRELAY_VPN_PROTOCOL") {
+            Ok(s) if !s.is_empty() => VpnProtocol::from_str_lossy(&s)?,
+            _ => file.vpn_protocol.unwrap_or_default(),
         };
+        let vpn_auth_file = file
+            .vpn_auth_file
+            .clone()
+            .or_else(|| std::env::var_os("FASTVPNRELAY_VPN_AUTH_FILE").map(PathBuf::from))
+            .or_else(|| Some(PathBuf::from(DEFAULT_VPN_AUTH_FILE)));
+        let vpn_credentials = load_vpn_credentials(vpn_auth_file.as_deref());
 
         let cfg = Self {
             public_listen: env_or(
@@ -124,18 +150,27 @@ impl Config {
                 DEFAULT_ADMIN_LISTEN,
             )
             .parse()?,
-            upstream: env_or("FASTVPNRELAY_UPSTREAM", file.upstream.as_deref(), DEFAULT_UPSTREAM).parse()?,
-            upstream_auth,
-            rotate_url: env_or(
-                "FASTVPNRELAY_ROTATE_URL",
-                file.rotate_url.as_deref(),
-                DEFAULT_ROTATE_URL,
+            vpn_protocol,
+            vpn_profiles_dir: env_path(
+                "FASTVPNRELAY_VPN_PROFILES_DIR",
+                file.vpn_profiles_dir.as_deref(),
+                DEFAULT_VPN_PROFILES_DIR,
             ),
-            status_url: env_or(
-                "FASTVPNRELAY_STATUS_URL",
-                file.status_url.as_deref(),
-                DEFAULT_STATUS_URL,
-            ),
+            vpn_profile: std::env::var("FASTVPNRELAY_VPN_PROFILE")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .or(file.vpn_profile),
+            vpn_auth_file,
+            vpn_credentials,
+            vpn_mtu: match std::env::var("FASTVPNRELAY_VPN_MTU") {
+                Ok(s) if !s.is_empty() => Some(s.parse().context("invalid FASTVPNRELAY_VPN_MTU")?),
+                _ => file.vpn_mtu,
+            },
+            vpn_connect_timeout_secs: env_num(
+                "FASTVPNRELAY_VPN_CONNECT_TIMEOUT_SECS",
+                file.vpn_connect_timeout_secs,
+                20,
+            )?,
             tls_cert: env_path("FASTVPNRELAY_TLS_CERT", file.tls_cert.as_deref(), DEFAULT_CERT),
             tls_key: env_path("FASTVPNRELAY_TLS_KEY", file.tls_key.as_deref(), DEFAULT_KEY),
             tokens_file: env_path(
@@ -152,9 +187,9 @@ impl Config {
             default_max_concurrent: env_num("FASTVPNRELAY_DEFAULT_MAX_CONCURRENT", file.default_max_concurrent, 16)?,
             max_header_bytes: env_num("FASTVPNRELAY_MAX_HEADER_BYTES", file.max_header_bytes, 65_536)?,
             connect_timeout_secs: env_num("FASTVPNRELAY_CONNECT_TIMEOUT_SECS", file.connect_timeout_secs, 15)?,
-            upstream_connect_timeout_secs: env_num(
-                "FASTVPNRELAY_UPSTREAM_CONNECT_TIMEOUT_SECS",
-                file.upstream_connect_timeout_secs,
+            tunnel_connect_timeout_secs: env_num(
+                "FASTVPNRELAY_TUNNEL_CONNECT_TIMEOUT_SECS",
+                file.tunnel_connect_timeout_secs,
                 12,
             )?,
             idle_timeout_secs: env_num("FASTVPNRELAY_IDLE_TIMEOUT_SECS", file.idle_timeout_secs, 300)?,
@@ -179,6 +214,23 @@ impl Config {
         };
         Ok(cfg)
     }
+}
+
+fn load_vpn_credentials(auth_file: Option<&Path>) -> Option<(String, String)> {
+    if let (Ok(user), Ok(pass)) = (
+        std::env::var("FASTVPNRELAY_VPN_USER"),
+        std::env::var("FASTVPNRELAY_VPN_PASS"),
+    ) && !user.is_empty()
+        && !pass.is_empty()
+    {
+        return Some((user, pass));
+    }
+    let path = auth_file?;
+    let content = std::fs::read_to_string(path).ok()?;
+    let mut lines = content.lines().map(str::trim).filter(|l| !l.is_empty());
+    let user = lines.next()?.to_owned();
+    let pass = lines.next()?.to_owned();
+    Some((user, pass))
 }
 
 fn env_or(env: &str, file: Option<&str>, default: &str) -> String {

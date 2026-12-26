@@ -148,7 +148,7 @@ export function VpnRotationPanel({ totals, watchdog, rotating, onRotate }: VpnRo
             <div className="flex min-w-0 flex-col gap-3 rounded-[14px] border border-border-subtle bg-surface p-4">
                 <span className="text-xs font-semibold tracking-wider text-text-muted uppercase">Rotation History</span>
                 {rotations.length === 0 ? (
-                    <p className="py-6 text-center text-xs text-text-muted">No rotations recorded by watchdog yet.</p>
+                    <p className="py-6 text-center text-xs text-text-muted">No VPN rotations recorded yet.</p>
                 ) : (
                     <div className="custom-scrollbar overflow-x-auto">
                         <table className="w-full border-collapse text-xs">

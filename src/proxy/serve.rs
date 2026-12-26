@@ -23,7 +23,8 @@ use crate::proxy::auth::{KeyStore, RateConfig};
 use crate::proxy::config::Config;
 use crate::proxy::db_sync;
 use crate::proxy::relay::{self, Relay};
-use crate::proxy::rotation::Rotator;
+use crate::proxy::vpn::EgressDialer;
+use crate::proxy::vpn::manager::VpnManager;
 
 pub async fn run() -> Result<()> {
     let config_path = std::env::args()
@@ -39,14 +40,11 @@ pub async fn run() -> Result<()> {
             max_concurrent: cfg.default_max_concurrent,
         },
     )?;
-    let rotator = Arc::new(Rotator::new(
-        cfg.rotate_url.clone(),
-        cfg.status_url.clone(),
-        cfg.auto_rotate,
-        cfg.rotate_cooldown_secs,
-    ));
-    db_sync::init(Arc::clone(&cfg), Arc::clone(&keys), Arc::clone(&rotator));
-    let relay = Relay::new((*cfg).clone(), keys, Arc::clone(&rotator));
+    let vpn_mgr = VpnManager::new(Arc::clone(&cfg));
+    vpn_mgr.start_background();
+    let vpn: Arc<dyn EgressDialer> = vpn_mgr;
+    db_sync::init(Arc::clone(&cfg), Arc::clone(&keys), Arc::clone(&vpn));
+    let relay = Relay::new((*cfg).clone(), keys, Arc::clone(&vpn));
     db_sync::set_metrics(Arc::clone(&relay.metrics));
     // Boot Laravel once and re-use its axum router on the public TLS port.
     let app = crate::configure().create();

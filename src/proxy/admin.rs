@@ -100,16 +100,16 @@ async fn handle<S: AsyncReadExt + AsyncWriteExt + Unpin>(stream: &mut S, relay: 
             respond_json(stream, 200, &body).await
         }
         ("GET", "/status") => {
-            let watchdog = tokio::time::timeout(Duration::from_secs(8), relay.rotator.status())
+            let vpn_status = tokio::time::timeout(Duration::from_secs(8), relay.vpn.status())
                 .await
-                .ok()
-                .and_then(Result::ok);
+                .ok();
             let body = json!({
                 "status": "ok",
+                "protocol": relay.vpn.protocol(),
                 "metrics": relay.metrics.snapshot(),
                 "keys": relay.keys.key_count().await,
-                "upstream": relay.cfg.upstream.to_string(),
-                "watchdog": watchdog,
+                "vpn": vpn_status,
+                "watchdog": vpn_status,
             });
             respond_json(stream, 200, &body).await
         }
@@ -138,7 +138,7 @@ async fn handle<S: AsyncReadExt + AsyncWriteExt + Unpin>(stream: &mut S, relay: 
                 .ok()
                 .and_then(|v| v.get("reason").and_then(|r| r.as_str()).map(str::to_string))
                 .unwrap_or_else(|| "admin_api".to_string());
-            match relay.rotator.rotate(&reason, true).await {
+            match relay.vpn.rotate(&reason, true).await {
                 Ok(rotated) => respond_json(stream, 200, &json!({"ok": true, "rotated": rotated})).await,
                 Err(err) => {
                     tracing::warn!(error = %err, "admin rotation failed");

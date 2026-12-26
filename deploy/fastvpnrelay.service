@@ -1,6 +1,6 @@
 [Unit]
 Description=FastVPN public relay (Rust)
-After=network-online.target 9router-vpn-forward.service
+After=network-online.target
 Wants=network-online.target
 
 [Service]
