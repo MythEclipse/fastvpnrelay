@@ -165,11 +165,23 @@ async fn read_json_response(stream: &mut tokio::net::TcpStream) -> Result<Value>
         .context("missing status line")?
         .parse()
         .context("invalid status")?;
-    let body = &buf[header_end..];
+    // Watchdog uses Connection: close; collect the full body (which can arrive
+    // in multiple TCP segments, especially for /status with rotation history).
+    let mut body = buf[header_end..].to_vec();
+    loop {
+        if body.len() > 1_048_576 {
+            bail!("watchdog response body too large");
+        }
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
     if !(200..300).contains(&status) {
         bail!("watchdog returned HTTP {status}");
     }
-    serde_json::from_slice(body).context("invalid watchdog JSON")
+    serde_json::from_slice(&body).context("invalid watchdog JSON")
 }
 
 fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
