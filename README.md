@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <strong>Public &amp; Authenticated HTTPS Proxy Relay with Live Usage Analytics &amp; VPN Exit Rotation</strong>
+  <strong>Pure Native Rust HTTPS Proxy Relay with Built-In Userspace OpenVPN &amp; WireGuard Egress</strong>
 </p>
 
 <p align="center">
@@ -15,20 +15,23 @@
 </p>
 
 <p align="center">
-  <code>Laravel for Rust 0.5</code> · <code>Halogen 0.7</code> · <code>Public 512 KiB/s</code> · <code>Auth Unlimited</code> · <code>SSRF Guard</code>
+  <code>Pure Rust VPN</code> · <code>OpenVPN + WireGuard</code> · <code>smoltcp</code> · <code>boringtun</code> · <code>Public 512 KiB/s</code> · <code>Auth Unlimited</code> · <code>SSRF Guard</code>
 </p>
 
-Authenticated &amp; public HTTP/HTTPS proxy relay in front of the private FastVPN
-(Namecheap / Gluetun) egress proxy on orangevps. Public traffic works out of the
-box with a shared 512 KiB/s global bandwidth cap, while authenticated clients
-using a revocable relay token get unlimited bandwidth; the VPN login and the
-local `:18888` proxy never leave the server.
+Public &amp; authenticated HTTP/HTTPS proxy relay with a **100% pure native Rust
+userspace VPN egress engine** supporting both **OpenVPN (`.ovpn`)** and
+**WireGuard (`.conf`)** over a shared `smoltcp` TCP/IP stack — no Docker, no
+Gluetun, no watchdog sidecar, and no `tun0` device required. Public traffic works
+out of the box with a shared 512 KiB/s global bandwidth cap, while authenticated
+clients using a revocable relay token get unlimited bandwidth; VPN credentials
+never leave the server.
 
 The relay is a single Laravel for Rust (0.5) crate with a Halogen (0.7) admin
 panel styled after 9Router (`#E56A4A` coral + pixel-art branding): the proxy hot
-path lives in `src/proxy/`, keys and usage are stored in SQLite and managed from
-`/admin`, and the same binary serves the Laravel application (`migrate`,
-`relay:*` console commands) and the proxy (`serve`).
+path lives in `src/proxy/`, the native VPN engine lives in `src/proxy/vpn/`,
+keys and usage are stored in SQLite and managed from `/admin`, and the same
+binary serves the Laravel application (`migrate`, `relay:*` console commands)
+and the proxy (`serve`).
 
 ## How it works
 
@@ -38,18 +41,33 @@ client ──(TLS, optional token)──▶ fastvpnrelay :18443
                                      │  ├── /admin/overview  → 9Router-style Halogen Dashboard
                                      │  ├── /api/vpn, /rotate → VPN Status & Rotation API
                                      │  │
-                                     │  └── CONNECT <validated public IP>:<port>
-                                     │      (wait_if_rotating + 1× transient retry)
+                                     │  └── Dial <validated public IP>:<port>
+                                     │      (wait_if_rotating + retry)
                                      ▼
-                              FastVPN proxy :18888 (loopback only)
-                                     │
-                                     ▼
-                              Namecheap OpenVPN exit (Gluetun)
+                       Pure Rust Userspace VPN Engine
+                        (smoltcp 256 KiB TCP window)
+                       ├── OpenVPN v2 (rustls + AEAD/CBC)
+                       └── WireGuard (boringtun)
                                      │
                                      ▼
                                    internet
 ```
 
+- **Pure native Rust VPN egress** (`src/proxy/vpn/`):
+  - **OpenVPN v2** (`.ovpn`, TCP/UDP): `rustls` control channel with inline
+    `<ca>` verification, `tls-auth` / `tls-crypt`, `key_method=2` PRF,
+    `PUSH_REPLY` parsing, compression stubs (`comp-lzo no` / `compress stub` /
+    `stub-v2`), pre-initialized AEAD ciphers (`AES-256-GCM`, `AES-128-GCM`,
+    `CHACHA20-POLY1305`) and `AES-CBC+HMAC`, split full-duplex RX/TX tasks, and
+    TX write batching (up to 16 packets per syscall).
+  - **WireGuard** (`.conf`): `boringtun` userspace Noise_IKpsk2 tunnel over
+    UDP with keepalives and zero kernel interface setup.
+  - **Shared `smoltcp` userspace TCP/IP stack** with 256 KiB TCP windows,
+    batch packet draining (up to 64 packets/poll), and `api.ipify.org` exit IP
+    probing.
+  - **Zero-downtime make-before-break rotation** (~1.5s live on OpenVPN TCP)
+    with cooldown gating, in-flight deduplication, and automatic reconnect if a
+    tunnel drops.
 - Rust + Tokio + rustls, full-duplex 64 KiB streaming (SSE, WebSocket, large
   uploads/downloads); no request/response buffering.
 - HTTPS proxy and Halogen admin panel on `0.0.0.0:18443`
@@ -61,25 +79,43 @@ client ──(TLS, optional token)──▶ fastvpnrelay :18443
   `/metrics`, `POST /rotate` (admin token required).
 - Control plane: relay keys (`relay_keys`) and per-request usage
   (`relay_usages`) in SQLite (`/var/lib/fastvpnrelay/relay.sqlite`, WAL).
-  Only SHA-256 hashes of tokens are stored. A scoped tick mirrors enabled keys
-  from SQLite to the 0600 `/etc/fastvpnrelay/tokens.json` every 3 seconds and
-  hot-reloads the in-memory `KeyStore`; legacy `tokens.json` entries are
-  imported into SQLite once on first boot.
-- Optional upstream proxy credentials are read from
-  `FASTVPNRELAY_UPSTREAM_USER`/`FASTVPNRELAY_UPSTREAM_PASS` and only injected on
-  the loopback hop; all client auth headers are stripped.
+  Only SHA-256 hashes of tokens are stored. Enabled keys are mirrored to the
+  0600 `/etc/fastvpnrelay/tokens.json` only when the key set changes (no
+  redundant disk rewrites), hot-reloading the in-memory `KeyStore`.
 - SSRF protection: private, loopback, link-local, CGNAT/Tailscale, multicast
   and cloud metadata addresses are refused; DNS is resolved and checked before
-  dialing, and the validated IP is used for the upstream CONNECT (no DNS
-  rebinding). Default-denied ports: SSH, SMTP, IMAP, MySQL, Postgres, Redis.
+  dialing, and the validated IP is passed directly to the native VPN stack (no
+  DNS rebinding). Default-denied ports: SSH, SMTP, IMAP, MySQL, Postgres, Redis.
 - Per-token rate limit (rpm), concurrency cap, global connection cap,
   hot key reload (revocation takes effect without restart).
 - Public no-auth mode is enabled by default (`public_no_auth = true`) and shares
   a global combined bandwidth cap (`public_bandwidth_bytes_per_sec = 524288`,
   512 KiB/s). Clients that present a valid relay token bypass the bandwidth cap
   (unlimited bandwidth); invalid or revoked tokens are still rejected with `407`.
-- Optional VPN exit rotation through the loopback watchdog at
-  `127.0.0.1:18889/rotate` with cooldown and in-flight deduplication.
+
+## Native VPN Configuration
+
+Select the protocol in `/etc/fastvpnrelay/config.toml` and place your profile
+files inside `vpn_profiles_dir`:
+
+```toml
+# OpenVPN (.ovpn profiles, e.g. Namecheap FastVPN)
+vpn_protocol = "openvpn"
+vpn_profiles_dir = "/etc/fastvpnrelay/profiles"
+# Two-line file: line 1 = username, line 2 = password
+# (or set FASTVPNRELAY_VPN_USER / FASTVPNRELAY_VPN_PASS env vars)
+vpn_auth_file = "/etc/fastvpnrelay/vpn.auth"
+vpn_connect_timeout_secs = 20
+tunnel_connect_timeout_secs = 12
+```
+
+To use WireGuard instead, switch `vpn_protocol` and drop `.conf` files into the
+profiles directory:
+
+```toml
+vpn_protocol = "wireguard"
+vpn_profiles_dir = "/etc/fastvpnrelay/profiles"
+```
 
 ## Admin panel (Halogen)
 
