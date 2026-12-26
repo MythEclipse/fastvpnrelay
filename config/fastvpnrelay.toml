@@ -34,7 +34,7 @@ default_max_concurrent = 16
 max_header_bytes = 65536
 connect_timeout_secs = 15
 upstream_connect_timeout_secs = 12
-idle_timeout_secs = 300
+idle_timeout_secs = 600
 max_concurrent_connections = 512
 
 # Allow unauthenticated public proxy requests with a shared global bandwidth cap.
