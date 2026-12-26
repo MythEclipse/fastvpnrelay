@@ -186,7 +186,8 @@ impl Config {
         if !self.allow_private_targets && addrs.iter().any(|ip| !is_public_ip(*ip)) {
             return Err(PolicyError::BlockedAddress);
         }
-        Ok(addrs[0])
+        // Prefer IPv4 for the IPv4-only upstream VPN egress.
+        Ok(select_target_ip(&addrs))
     }
 }
 
@@ -198,9 +199,30 @@ pub fn ip_authority(ip: IpAddr, port: u16) -> String {
     }
 }
 
+/// Prefer IPv4: the upstream VPN egress (OpenVPN/Gluetun) is IPv4-only,
+/// so sending an IPv6 literal in CONNECT fails with 503.
+fn select_target_ip(addrs: &[IpAddr]) -> IpAddr {
+    addrs
+        .iter()
+        .find(|ip| ip.is_ipv4())
+        .copied()
+        .unwrap_or(addrs[0])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefers_ipv4_when_dns_returns_ipv6_first() {
+        let addrs = [
+            "2606:4700::6810:7b60".parse::<IpAddr>().unwrap(),
+            "104.16.123.96".parse().unwrap(),
+        ];
+        assert_eq!(select_target_ip(&addrs), addrs[1]);
+        let v6only = [addrs[0]];
+        assert_eq!(select_target_ip(&v6only), addrs[0]);
+    }
 
     #[test]
     fn parse_connect_authorities() {
