@@ -216,7 +216,15 @@ impl OpenVpnTunnel {
             CipherKind::Aes256Cbc => "AES-256-CBC",
             CipherKind::Aes128Cbc => "AES-128-CBC",
         };
-        let km2 = build_key_method_2_payload(&pre_master, &client_r1, &client_r2, &user, &pass, negotiated_hint);
+        let km2 = build_key_method_2_payload(
+            &pre_master,
+            &client_r1,
+            &client_r2,
+            &user,
+            &pass,
+            negotiated_hint,
+            profile.effective_proto(remote),
+        );
         tls.writer().write_all(&km2)?;
         send_tls_control(
             &mut tls,
@@ -288,6 +296,17 @@ impl OpenVpnTunnel {
         let peer_id = push_opts.peer_id;
         let mtu = mtu_override.or(push_opts.tun_mtu).unwrap_or(profile.tun_mtu);
         let ping_secs = push_opts.ping_secs.unwrap_or(10).max(5);
+        let compression = push_opts.compression;
+
+        tracing::info!(
+            profile = %profile.name,
+            local_ip = %local_ip,
+            cipher = ?cipher_kind,
+            peer_id = ?peer_id,
+            compression = ?compression,
+            push_reply = %push_text.trim_end_matches('\0'),
+            "OpenVPN tunnel established"
+        );
 
         let mut cipher = DataChannelCipher::new(cipher_kind, profile.auth, &key_material);
         let data_header: Vec<u8> = if let Some(pid) = peer_id {
@@ -307,12 +326,14 @@ impl OpenVpnTunnel {
         tokio::spawn(async move {
             let mut ping_tick = tokio::time::interval(Duration::from_secs(ping_secs));
             ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut decrypt_errors: u32 = 0;
             loop {
                 tokio::select! {
                     _ = shutdown_rx.changed() => break,
                     pkt = tun_out_rx.recv() => {
                         let Some(ip_pkt) = pkt else { break };
-                        if let Ok(enc) = cipher.encrypt(&data_header, &ip_pkt)
+                        let framed = compression.wrap(&ip_pkt);
+                        if let Ok(enc) = cipher.encrypt(&data_header, &framed)
                             && let Err(err) = transport.send_packet(&enc).await
                         {
                             tracing::debug!(profile = %profile_name, error = %err, "OpenVPN send failed");
@@ -320,7 +341,8 @@ impl OpenVpnTunnel {
                         }
                     }
                     _ = ping_tick.tick() => {
-                        if let Ok(enc) = cipher.encrypt(&data_header, &OVPN_PING_PAYLOAD) {
+                        let framed = compression.wrap(&OVPN_PING_PAYLOAD);
+                        if let Ok(enc) = cipher.encrypt(&data_header, &framed) {
                             let _ = transport.send_packet(&enc).await;
                         }
                     }
@@ -331,18 +353,52 @@ impl OpenVpnTunnel {
                         match op {
                             P_DATA_V2 if n > 4 => {
                                 let hdr = &recv_buf[..4];
-                                if let Ok(pt) = cipher.decrypt(hdr, &recv_buf[4..n])
-                                    && pt != OVPN_PING_PAYLOAD
-                                {
-                                    let _ = tun_in_tx.try_send(pt);
+                                match cipher.decrypt(hdr, &recv_buf[4..n]) {
+                                    Ok(pt) => {
+                                        let inner = compression.unwrap(&pt);
+                                        if inner != OVPN_PING_PAYLOAD {
+                                            let _ = tun_in_tx.try_send(inner.to_vec());
+                                        }
+                                    }
+                                    Err(err) => {
+                                        decrypt_errors += 1;
+                                        if decrypt_errors <= 5 {
+                                            tracing::warn!(profile = %profile_name, opcode = op, len = n, error = %err, "OpenVPN data decrypt failed");
+                                        }
+                                    }
                                 }
                             }
                             P_DATA_V1 if n > 1 => {
                                 let hdr = &recv_buf[..1];
-                                if let Ok(pt) = cipher.decrypt(hdr, &recv_buf[1..n])
-                                    && pt != OVPN_PING_PAYLOAD
+                                match cipher.decrypt(hdr, &recv_buf[1..n]) {
+                                    Ok(pt) => {
+                                        let inner = compression.unwrap(&pt);
+                                        if inner != OVPN_PING_PAYLOAD {
+                                            let _ = tun_in_tx.try_send(inner.to_vec());
+                                        }
+                                    }
+                                    Err(err) => {
+                                        decrypt_errors += 1;
+                                        if decrypt_errors <= 5 {
+                                            tracing::warn!(profile = %profile_name, opcode = op, len = n, error = %err, "OpenVPN data decrypt failed");
+                                        }
+                                    }
+                                }
+                            }
+                            P_CONTROL_V1 => {
+                                if let Ok(decoded) = decode_control_packet(&recv_buf[..n], tls_auth.as_ref(), tls_crypt.as_ref())
+                                    && let Some(mid) = decoded.msg_id
                                 {
-                                    let _ = tun_in_tx.try_send(pt);
+                                    let ack = encode_ack_packet(
+                                        &client_sid,
+                                        &server_sid,
+                                        &[mid],
+                                        tls_auth.as_ref(),
+                                        tls_crypt.as_ref(),
+                                        &mut replay_id,
+                                        start_ts,
+                                    );
+                                    let _ = transport.send_packet(&ack).await;
                                 }
                             }
                             P_CONTROL_SOFT_RESET_V1 => {

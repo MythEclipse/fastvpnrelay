@@ -11,7 +11,7 @@ use rustls::{DigitallySignedStruct, RootCertStore, SignatureScheme};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 
-use crate::proxy::vpn::openvpn::config::CipherKind;
+use crate::proxy::vpn::openvpn::config::{CipherKind, OvpnProto};
 
 pub const P_CONTROL_HARD_RESET_CLIENT_V2: u8 = 7;
 pub const P_CONTROL_HARD_RESET_SERVER_V2: u8 = 8;
@@ -148,6 +148,49 @@ impl ServerCertVerifier for OvpnCaVerifier {
     }
 }
 
+/// OpenVPN data-channel compression stub mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CompressionMode {
+    #[default]
+    None,
+    /// `comp-lzo no` / `compress stub`: prepend `0xfa` on TX, strip `0xfa` on RX.
+    StubV1,
+    /// `compress stub-v2`: prepend `[0x50, 0xfa]` on TX when first byte is `0x50`, strip on RX.
+    StubV2,
+}
+
+impl CompressionMode {
+    pub fn wrap(self, payload: &[u8]) -> Vec<u8> {
+        match self {
+            Self::None => payload.to_vec(),
+            Self::StubV1 => {
+                let mut out = Vec::with_capacity(1 + payload.len());
+                out.push(0xfa);
+                out.extend_from_slice(payload);
+                out
+            }
+            Self::StubV2 => {
+                if payload.first() == Some(&0x50) {
+                    let mut out = Vec::with_capacity(2 + payload.len());
+                    out.extend_from_slice(&[0x50, 0xfa]);
+                    out.extend_from_slice(payload);
+                    out
+                } else {
+                    payload.to_vec()
+                }
+            }
+        }
+    }
+
+    pub fn unwrap(self, payload: &[u8]) -> &[u8] {
+        match self {
+            Self::None => payload,
+            Self::StubV1 => payload.strip_prefix(&[0xfa]).unwrap_or(payload),
+            Self::StubV2 => payload.strip_prefix(&[0x50, 0xfa]).unwrap_or(payload),
+        }
+    }
+}
+
 /// Parsed options from an OpenVPN `PUSH_REPLY` message.
 #[derive(Clone, Debug, Default)]
 pub struct PushOptions {
@@ -157,6 +200,7 @@ pub struct PushOptions {
     pub peer_id: Option<u32>,
     pub tun_mtu: Option<usize>,
     pub ping_secs: Option<u64>,
+    pub compression: CompressionMode,
 }
 
 impl PushOptions {
@@ -205,6 +249,20 @@ impl PushOptions {
                         opts.ping_secs = Some(secs);
                     }
                 }
+                "compress" => {
+                    let arg = parts.next().unwrap_or("");
+                    if arg.eq_ignore_ascii_case("stub-v2") {
+                        opts.compression = CompressionMode::StubV2;
+                    } else if arg.eq_ignore_ascii_case("stub") || arg.eq_ignore_ascii_case("lzo") {
+                        opts.compression = CompressionMode::StubV1;
+                    }
+                }
+                "comp-lzo" => {
+                    let arg = parts.next().unwrap_or("no");
+                    if arg.eq_ignore_ascii_case("no") || arg.eq_ignore_ascii_case("adaptive") {
+                        opts.compression = CompressionMode::StubV1;
+                    }
+                }
                 _ => {}
             }
         }
@@ -232,11 +290,16 @@ pub fn build_key_method_2_payload(
     username: &str,
     password: &str,
     cipher_name: &str,
+    proto: OvpnProto,
 ) -> Vec<u8> {
+    let proto_str = match proto {
+        OvpnProto::Tcp => "TCPv4_CLIENT",
+        OvpnProto::Udp => "UDPv4",
+    };
     let options = format!(
-        "V4,dev-type tun,link-mtu 1550,tun-mtu 1500,proto UDPv4,cipher {cipher_name},auth SHA256,keysize 256,key-method 2,tls-client"
+        "V4,dev-type tun,link-mtu 1550,tun-mtu 1500,proto {proto_str},cipher {cipher_name},auth SHA256,keysize 256,key-method 2,tls-client"
     );
-    let peer_info = "IV_VER=2.6.0\nIV_PLAT=linux\nIV_NCP=2\nIV_CIPHERS=AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305:AES-256-CBC\nIV_PROTO=2\n";
+    let peer_info = "IV_VER=2.6.0\nIV_PLAT=linux\nIV_NCP=2\nIV_CIPHERS=AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305:AES-256-CBC\nIV_PROTO=2\nIV_COMP_STUB=1\nIV_COMP_STUBv2=1\n";
 
     let mut out = Vec::with_capacity(256);
     out.extend_from_slice(&0u32.to_be_bytes()); // literal 0
