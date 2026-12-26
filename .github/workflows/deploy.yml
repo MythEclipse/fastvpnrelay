@@ -9,9 +9,9 @@ jobs:
     build:
         runs-on: ubuntu-latest
         steps:
-            - uses: actions/checkout@v4
+            - uses: actions/checkout@v7
 
-            - uses: actions/setup-node@v4
+            - uses: actions/setup-node@v7
               with:
                   node-version: 24
                   cache: npm
@@ -39,7 +39,7 @@ jobs:
                   tar -czf dist/fastvpnrelay-linux-amd64.tar.gz -C dist \
                     fastvpnrelay fastvpnrelay.service fastvpnrelay.toml resources public
 
-            - uses: actions/upload-artifact@v4
+            - uses: actions/upload-artifact@v7
               with:
                   name: fastvpnrelay-linux-amd64
                   path: dist/fastvpnrelay-linux-amd64.tar.gz
