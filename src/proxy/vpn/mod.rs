@@ -9,6 +9,8 @@ pub mod wireguard;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Result;
 use serde_json::Value;
@@ -29,11 +31,17 @@ pub struct ActiveTunnel {
     pub profile: String,
     pub local_ip: IpAddr,
     pub netstack: UserspaceNetStackHandle,
+    pub alive: Arc<AtomicBool>,
     pub shutdown_tx: watch::Sender<bool>,
 }
 
 impl ActiveTunnel {
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Relaxed)
+    }
+
     pub fn shutdown(&self) {
+        self.alive.store(false, Ordering::Relaxed);
         let _ = self.shutdown_tx.send(true);
         self.netstack.shutdown();
     }

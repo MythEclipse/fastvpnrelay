@@ -5,6 +5,7 @@
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -260,6 +261,8 @@ impl WireGuardTunnel {
         let (tun_in_tx, tun_in_rx) = mpsc::channel::<Vec<u8>>(512);
         let (tun_out_tx, mut tun_out_rx) = mpsc::channel::<Vec<u8>>(512);
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let alive = Arc::new(AtomicBool::new(true));
+        let task_alive = Arc::clone(&alive);
 
         let mtu = mtu_override.unwrap_or(profile.mtu);
         let netstack = UserspaceNetStack::spawn(profile.local_ip, profile.prefix_len, mtu, tun_in_rx, tun_out_tx);
@@ -321,6 +324,7 @@ impl WireGuardTunnel {
                     }
                 }
             }
+            task_alive.store(false, Ordering::Relaxed);
         });
 
         Ok(ActiveTunnel {
@@ -328,6 +332,7 @@ impl WireGuardTunnel {
             profile: profile.name.clone(),
             local_ip: profile.local_ip,
             netstack,
+            alive,
             shutdown_tx,
         })
     }

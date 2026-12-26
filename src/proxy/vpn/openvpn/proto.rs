@@ -27,7 +27,69 @@ pub enum OvpnTransport {
     Udp(UdpSocket),
 }
 
+pub enum OvpnReader {
+    Tcp(tokio::net::tcp::OwnedReadHalf),
+    Udp(std::sync::Arc<UdpSocket>),
+}
+
+pub enum OvpnWriter {
+    Tcp(tokio::net::tcp::OwnedWriteHalf),
+    Udp(std::sync::Arc<UdpSocket>),
+}
+
+impl OvpnReader {
+    pub async fn recv_packet(&mut self, buf: &mut [u8]) -> Result<usize> {
+        match self {
+            Self::Tcp(stream) => {
+                let mut len_buf = [0u8; 2];
+                stream.read_exact(&mut len_buf).await?;
+                let len = u16::from_be_bytes(len_buf) as usize;
+                if len > buf.len() {
+                    bail!("incoming OpenVPN TCP packet too large ({len} bytes)");
+                }
+                stream.read_exact(&mut buf[..len]).await?;
+                Ok(len)
+            }
+            Self::Udp(sock) => {
+                let n = sock.recv(buf).await?;
+                Ok(n)
+            }
+        }
+    }
+}
+
+impl OvpnWriter {
+    pub async fn send_packet(&mut self, pkt: &[u8]) -> Result<()> {
+        match self {
+            Self::Tcp(stream) => {
+                let len = u16::try_from(pkt.len()).context("OpenVPN packet exceeds u16 length")?;
+                stream.write_all(&len.to_be_bytes()).await?;
+                stream.write_all(pkt).await?;
+                stream.flush().await?;
+                Ok(())
+            }
+            Self::Udp(sock) => {
+                sock.send(pkt).await?;
+                Ok(())
+            }
+        }
+    }
+}
+
 impl OvpnTransport {
+    pub fn into_split(self) -> (OvpnReader, OvpnWriter) {
+        match self {
+            Self::Tcp(stream) => {
+                let (r, w) = stream.into_split();
+                (OvpnReader::Tcp(r), OvpnWriter::Tcp(w))
+            }
+            Self::Udp(sock) => {
+                let s = std::sync::Arc::new(sock);
+                (OvpnReader::Udp(std::sync::Arc::clone(&s)), OvpnWriter::Udp(s))
+            }
+        }
+    }
+
     pub async fn send_packet(&mut self, pkt: &[u8]) -> Result<()> {
         match self {
             Self::Tcp(stream) => {

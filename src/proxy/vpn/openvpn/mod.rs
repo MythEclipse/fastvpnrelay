@@ -7,6 +7,7 @@ pub mod proto;
 use std::io::{Read, Write};
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
@@ -308,7 +309,7 @@ impl OpenVpnTunnel {
             "OpenVPN tunnel established"
         );
 
-        let mut cipher = DataChannelCipher::new(cipher_kind, profile.auth, &key_material);
+        let cipher = Arc::new(DataChannelCipher::new(cipher_kind, profile.auth, &key_material));
         let data_header: Vec<u8> = if let Some(pid) = peer_id {
             let b = pid.to_be_bytes();
             vec![P_DATA_V2 << 3, b[1], b[2], b[3]]
@@ -318,97 +319,138 @@ impl OpenVpnTunnel {
 
         let (tun_in_tx, tun_in_rx) = mpsc::channel::<Vec<u8>>(512);
         let (tun_out_tx, mut tun_out_rx) = mpsc::channel::<Vec<u8>>(512);
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Vec<u8>>(32);
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let alive = Arc::new(AtomicBool::new(true));
 
         let netstack = UserspaceNetStack::spawn(local_ip, push_opts.prefix_len, mtu, tun_in_rx, tun_out_tx);
-        let profile_name = profile.name.clone();
+        let (mut reader, mut writer) = transport.into_split();
 
+        // Dedicated TX task (never cancels RX reads).
+        let tx_cipher = Arc::clone(&cipher);
+        let tx_header = data_header;
+        let tx_alive = Arc::clone(&alive);
+        let tx_shutdown_tx = shutdown_tx.clone();
+        let tx_profile = profile.name.clone();
         tokio::spawn(async move {
             let mut ping_tick = tokio::time::interval(Duration::from_secs(ping_secs));
             ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let mut decrypt_errors: u32 = 0;
             loop {
                 tokio::select! {
                     _ = shutdown_rx.changed() => break,
                     pkt = tun_out_rx.recv() => {
                         let Some(ip_pkt) = pkt else { break };
                         let framed = compression.wrap(&ip_pkt);
-                        if let Ok(enc) = cipher.encrypt(&data_header, &framed)
-                            && let Err(err) = transport.send_packet(&enc).await
+                        if let Ok(enc) = tx_cipher.encrypt(&tx_header, &framed)
+                            && let Err(err) = writer.send_packet(&enc).await
                         {
-                            tracing::debug!(profile = %profile_name, error = %err, "OpenVPN send failed");
+                            tracing::warn!(profile = %tx_profile, error = %err, "OpenVPN TX send failed");
+                            break;
+                        }
+                    }
+                    ctrl = ctrl_rx.recv() => {
+                        let Some(pkt) = ctrl else { break };
+                        if let Err(err) = writer.send_packet(&pkt).await {
+                            tracing::warn!(profile = %tx_profile, error = %err, "OpenVPN control ACK send failed");
                             break;
                         }
                     }
                     _ = ping_tick.tick() => {
                         let framed = compression.wrap(&OVPN_PING_PAYLOAD);
-                        if let Ok(enc) = cipher.encrypt(&data_header, &framed) {
-                            let _ = transport.send_packet(&enc).await;
-                        }
-                    }
-                    recv = transport.recv_packet(&mut recv_buf) => {
-                        let Ok(n) = recv else { break };
-                        if n == 0 { continue; }
-                        let op = recv_buf[0] >> 3;
-                        match op {
-                            P_DATA_V2 if n > 4 => {
-                                let hdr = &recv_buf[..4];
-                                match cipher.decrypt(hdr, &recv_buf[4..n]) {
-                                    Ok(pt) => {
-                                        let inner = compression.unwrap(&pt);
-                                        if inner != OVPN_PING_PAYLOAD {
-                                            let _ = tun_in_tx.try_send(inner.to_vec());
-                                        }
-                                    }
-                                    Err(err) => {
-                                        decrypt_errors += 1;
-                                        if decrypt_errors <= 5 {
-                                            tracing::warn!(profile = %profile_name, opcode = op, len = n, error = %err, "OpenVPN data decrypt failed");
-                                        }
-                                    }
-                                }
-                            }
-                            P_DATA_V1 if n > 1 => {
-                                let hdr = &recv_buf[..1];
-                                match cipher.decrypt(hdr, &recv_buf[1..n]) {
-                                    Ok(pt) => {
-                                        let inner = compression.unwrap(&pt);
-                                        if inner != OVPN_PING_PAYLOAD {
-                                            let _ = tun_in_tx.try_send(inner.to_vec());
-                                        }
-                                    }
-                                    Err(err) => {
-                                        decrypt_errors += 1;
-                                        if decrypt_errors <= 5 {
-                                            tracing::warn!(profile = %profile_name, opcode = op, len = n, error = %err, "OpenVPN data decrypt failed");
-                                        }
-                                    }
-                                }
-                            }
-                            P_CONTROL_V1 => {
-                                if let Ok(decoded) = decode_control_packet(&recv_buf[..n], tls_auth.as_ref(), tls_crypt.as_ref())
-                                    && let Some(mid) = decoded.msg_id
-                                {
-                                    let ack = encode_ack_packet(
-                                        &client_sid,
-                                        &server_sid,
-                                        &[mid],
-                                        tls_auth.as_ref(),
-                                        tls_crypt.as_ref(),
-                                        &mut replay_id,
-                                        start_ts,
-                                    );
-                                    let _ = transport.send_packet(&ack).await;
-                                }
-                            }
-                            P_CONTROL_SOFT_RESET_V1 => {
-                                tracing::info!(profile = %profile_name, "OpenVPN soft reset received");
-                            }
-                            _ => {}
+                        if let Ok(enc) = tx_cipher.encrypt(&tx_header, &framed)
+                            && let Err(err) = writer.send_packet(&enc).await
+                        {
+                            tracing::warn!(profile = %tx_profile, error = %err, "OpenVPN keepalive send failed");
+                            break;
                         }
                     }
                 }
             }
+            tx_alive.store(false, Ordering::Relaxed);
+            let _ = tx_shutdown_tx.send(true);
+        });
+
+        // Dedicated RX task: `read_exact` is never cancelled by TX or timers.
+        let rx_cipher = Arc::clone(&cipher);
+        let rx_alive = Arc::clone(&alive);
+        let rx_shutdown_tx = shutdown_tx.clone();
+        let rx_profile = profile.name.clone();
+        tokio::spawn(async move {
+            let mut decrypt_errors: u32 = 0;
+            loop {
+                let n = match reader.recv_packet(&mut recv_buf).await {
+                    Ok(n) => n,
+                    Err(err) => {
+                        if rx_alive.load(Ordering::Relaxed) {
+                            tracing::warn!(profile = %rx_profile, error = %err, "OpenVPN RX closed");
+                        }
+                        break;
+                    }
+                };
+                if n == 0 {
+                    continue;
+                }
+                let op = recv_buf[0] >> 3;
+                match op {
+                    P_DATA_V2 if n > 4 => {
+                        let hdr = &recv_buf[..4];
+                        match rx_cipher.decrypt(hdr, &recv_buf[4..n]) {
+                            Ok(pt) => {
+                                let inner = compression.unwrap(&pt);
+                                if inner != OVPN_PING_PAYLOAD {
+                                    let _ = tun_in_tx.try_send(inner.to_vec());
+                                }
+                            }
+                            Err(err) => {
+                                decrypt_errors += 1;
+                                if decrypt_errors <= 5 {
+                                    tracing::warn!(profile = %rx_profile, opcode = op, len = n, error = %err, "OpenVPN data decrypt failed");
+                                }
+                            }
+                        }
+                    }
+                    P_DATA_V1 if n > 1 => {
+                        let hdr = &recv_buf[..1];
+                        match rx_cipher.decrypt(hdr, &recv_buf[1..n]) {
+                            Ok(pt) => {
+                                let inner = compression.unwrap(&pt);
+                                if inner != OVPN_PING_PAYLOAD {
+                                    let _ = tun_in_tx.try_send(inner.to_vec());
+                                }
+                            }
+                            Err(err) => {
+                                decrypt_errors += 1;
+                                if decrypt_errors <= 5 {
+                                    tracing::warn!(profile = %rx_profile, opcode = op, len = n, error = %err, "OpenVPN data decrypt failed");
+                                }
+                            }
+                        }
+                    }
+                    P_CONTROL_V1 => {
+                        if let Ok(decoded) =
+                            decode_control_packet(&recv_buf[..n], tls_auth.as_ref(), tls_crypt.as_ref())
+                            && let Some(mid) = decoded.msg_id
+                        {
+                            let ack = encode_ack_packet(
+                                &client_sid,
+                                &server_sid,
+                                &[mid],
+                                tls_auth.as_ref(),
+                                tls_crypt.as_ref(),
+                                &mut replay_id,
+                                start_ts,
+                            );
+                            let _ = ctrl_tx.try_send(ack);
+                        }
+                    }
+                    P_CONTROL_SOFT_RESET_V1 => {
+                        tracing::info!(profile = %rx_profile, "OpenVPN soft reset received");
+                    }
+                    _ => {}
+                }
+            }
+            rx_alive.store(false, Ordering::Relaxed);
+            let _ = rx_shutdown_tx.send(true);
         });
 
         Ok(ActiveTunnel {
@@ -416,6 +458,7 @@ impl OpenVpnTunnel {
             profile: profile.name.clone(),
             local_ip,
             netstack,
+            alive,
             shutdown_tx,
         })
     }

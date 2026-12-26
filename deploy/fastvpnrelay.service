@@ -8,7 +8,7 @@ Type=simple
 User=root
 WorkingDirectory=/opt/fastvpnrelay/current
 EnvironmentFile=/etc/fastvpnrelay/app.env
-Environment=RUST_LOG=fastvpnrelay=info
+Environment=RUST_LOG=fastvpnrelay=info,app=info
 ExecStart=/opt/fastvpnrelay/current/fastvpnrelay serve --config /etc/fastvpnrelay/config.toml
 Restart=on-failure
 RestartSec=3

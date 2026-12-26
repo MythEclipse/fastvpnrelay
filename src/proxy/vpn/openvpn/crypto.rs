@@ -1,6 +1,8 @@
 //! OpenVPN cryptography: TLS1-PRF key derivation, `tls-auth` HMAC,
 //! `tls-crypt` AES-256-CTR+HMAC-SHA256, and data-channel AEAD/CBC ciphers.
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use aes::Aes128;
 use aes::Aes256;
 use aes::cipher::generic_array::GenericArray;
@@ -259,7 +261,7 @@ pub struct DataChannelCipher {
     dec_hmac: [u8; 64],
     enc_implicit_iv: [u8; 8],
     dec_implicit_iv: [u8; 8],
-    next_pkt_id: u32,
+    next_pkt_id: AtomicU32,
 }
 
 impl DataChannelCipher {
@@ -290,7 +292,7 @@ impl DataChannelCipher {
             dec_hmac,
             enc_implicit_iv,
             dec_implicit_iv,
-            next_pkt_id: 1,
+            next_pkt_id: AtomicU32::new(1),
         }
     }
 
@@ -300,9 +302,11 @@ impl DataChannelCipher {
 
     /// Encrypt an L3 IP packet (or ping payload).
     /// `data_header` is `[opcode_keyid]` for `P_DATA_V1` or `[opcode_keyid, p0, p1, p2]` for `P_DATA_V2`.
-    pub fn encrypt(&mut self, data_header: &[u8], payload: &[u8]) -> Result<Vec<u8>> {
-        let pkt_id = self.next_pkt_id;
-        self.next_pkt_id = self.next_pkt_id.wrapping_add(1).max(1);
+    pub fn encrypt(&self, data_header: &[u8], payload: &[u8]) -> Result<Vec<u8>> {
+        let mut pkt_id = self.next_pkt_id.fetch_add(1, Ordering::Relaxed);
+        if pkt_id == 0 {
+            pkt_id = self.next_pkt_id.fetch_add(1, Ordering::Relaxed);
+        }
         let pkt_id_be = pkt_id.to_be_bytes();
 
         if self.kind.is_aead() {
@@ -559,7 +563,7 @@ mod tests {
             CipherKind::Aes128Gcm,
             CipherKind::ChaCha20Poly1305,
         ] {
-            let (mut enc, dec) = test_pair(kind, AuthDigest::Sha256);
+            let (enc, dec) = test_pair(kind, AuthDigest::Sha256);
             let hdr = [0x48u8, 0x00, 0x00, 0x07];
             let payload = b"hello openvpn aead";
             let packet = enc.encrypt(&hdr, payload).unwrap();
@@ -571,7 +575,7 @@ mod tests {
 
     #[test]
     fn cbc_hmac_data_v1_round_trip() {
-        let (mut enc, dec) = test_pair(CipherKind::Aes256Cbc, AuthDigest::Sha256);
+        let (enc, dec) = test_pair(CipherKind::Aes256Cbc, AuthDigest::Sha256);
         let hdr = [0x30u8];
         let payload = b"hello openvpn cbc";
         let packet = enc.encrypt(&hdr, payload).unwrap();

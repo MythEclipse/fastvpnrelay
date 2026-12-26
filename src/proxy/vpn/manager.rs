@@ -140,8 +140,26 @@ impl VpnManager {
                     protocol = mgr.protocol(),
                     dir = %mgr.cfg.vpn_profiles_dir.display(),
                     error = %err,
-                    "initial native VPN connection failed; will retry on rotate or next tick"
+                    "initial native VPN connection failed; monitor will retry"
                 );
+            }
+            let mut tick = tokio::time::interval(Duration::from_secs(10));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                let needs_reconnect = {
+                    let guard = mgr.active.read().await;
+                    !guard.as_ref().is_some_and(ActiveTunnel::is_alive)
+                };
+                if needs_reconnect {
+                    tracing::warn!(
+                        protocol = mgr.protocol(),
+                        "native VPN tunnel not alive; auto-reconnecting"
+                    );
+                    if let Err(err) = mgr.rotate_manual("auto_reconnect", true).await {
+                        tracing::warn!(error = %err, "auto-reconnect attempt failed");
+                    }
+                }
             }
         });
     }
@@ -255,6 +273,7 @@ impl EgressDialer for VpnManager {
                 let guard = self.active.read().await;
                 guard
                     .as_ref()
+                    .filter(|t| t.is_alive())
                     .map(|t| t.netstack.clone())
                     .context("native VPN tunnel is not connected")?
             };
@@ -346,7 +365,7 @@ impl EgressDialer for VpnManager {
     fn status(&self) -> Pin<Box<dyn Future<Output = Value> + Send + '_>> {
         Box::pin(async move {
             let active = self.active.read().await;
-            let healthy = active.is_some();
+            let healthy = active.as_ref().is_some_and(ActiveTunnel::is_alive);
             let profile = active.as_ref().map(|t| t.profile.clone());
             let local_ip = active.as_ref().map(|t| t.local_ip.to_string());
             drop(active);
