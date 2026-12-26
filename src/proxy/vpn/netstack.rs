@@ -22,9 +22,9 @@ use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{Notify, mpsc, oneshot};
 
-const TCP_RX_BUF: usize = 65_536;
-const TCP_TX_BUF: usize = 65_536;
-const MAX_BUFFERED_WRITE: usize = 131_072;
+const TCP_RX_BUF: usize = 262_144;
+const TCP_TX_BUF: usize = 262_144;
+const MAX_BUFFERED_WRITE: usize = 524_288;
 const EPHEMERAL_START: u16 = 49_152;
 const EPHEMERAL_END: u16 = 65_535;
 const DEFAULT_MTU: usize = 1420;
@@ -335,6 +335,8 @@ impl UserspaceNetStack {
                 }
 
                 let mut to_remove = Vec::new();
+                // Poll again immediately only if sockets moved data or changed state.
+                let mut moved = false;
                 for (&handle, entry) in active.iter_mut() {
                     let sock = sockets.get_mut::<tcp::Socket>(handle);
 
@@ -369,6 +371,7 @@ impl UserspaceNetStack {
                             total_sent += sock.send_slice(second).unwrap_or(0);
                         }
                         if total_sent > 0 {
+                            moved = true;
                             shared.tx.drain(..total_sent);
                             if let Some(w) = shared.write_waker.take() {
                                 w.wake();
@@ -377,6 +380,7 @@ impl UserspaceNetStack {
                     }
 
                     if shared.write_closed && shared.tx.is_empty() && sock.may_send() {
+                        moved = true;
                         sock.close();
                     }
 
@@ -425,14 +429,18 @@ impl UserspaceNetStack {
                     sockets.remove(handle);
                 }
 
-                // Poll again immediately if we moved data so outbound TCP segments leave promptly.
-                let now_after = SmolInstant::from_millis(start.elapsed().as_millis() as i64);
-                iface.poll(now_after, &mut device, &mut sockets);
-                while let Some(pkt) = device.tx_queue.pop_front() {
-                    if tun_tx.send(pkt).await.is_err() {
-                        return;
+                let now_after = if moved {
+                    let t = SmolInstant::from_millis(start.elapsed().as_millis() as i64);
+                    iface.poll(t, &mut device, &mut sockets);
+                    while let Some(pkt) = device.tx_queue.pop_front() {
+                        if tun_tx.send(pkt).await.is_err() {
+                            return;
+                        }
                     }
-                }
+                    t
+                } else {
+                    now
+                };
 
                 let delay = iface
                     .poll_delay(now_after, &sockets)
@@ -442,7 +450,16 @@ impl UserspaceNetStack {
                 tokio::select! {
                     pkt = tun_rx.recv() => {
                         match pkt {
-                            Some(p) => device.rx_queue.push_back(p),
+                            Some(p) => {
+                                device.rx_queue.push_back(p);
+                                // Batch up to 64 ready IP packets before polling smoltcp.
+                                while device.rx_queue.len() < 64 {
+                                    match tun_rx.try_recv() {
+                                        Ok(next) => device.rx_queue.push_back(next),
+                                        Err(_) => break,
+                                    }
+                                }
+                            }
                             None => return,
                         }
                     }

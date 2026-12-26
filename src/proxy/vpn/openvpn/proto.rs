@@ -59,13 +59,29 @@ impl OvpnReader {
 }
 
 impl OvpnWriter {
+    pub fn is_tcp(&self) -> bool {
+        matches!(self, Self::Tcp(_))
+    }
+
+    pub async fn write_raw(&mut self, buf: &[u8]) -> Result<()> {
+        match self {
+            Self::Tcp(stream) => {
+                stream.write_all(buf).await?;
+                Ok(())
+            }
+            Self::Udp(sock) => {
+                sock.send(buf).await?;
+                Ok(())
+            }
+        }
+    }
+
     pub async fn send_packet(&mut self, pkt: &[u8]) -> Result<()> {
         match self {
             Self::Tcp(stream) => {
                 let len = u16::try_from(pkt.len()).context("OpenVPN packet exceeds u16 length")?;
                 stream.write_all(&len.to_be_bytes()).await?;
                 stream.write_all(pkt).await?;
-                stream.flush().await?;
                 Ok(())
             }
             Self::Udp(sock) => {

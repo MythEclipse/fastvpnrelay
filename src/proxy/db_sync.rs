@@ -21,6 +21,7 @@ static KEYSTORE: OnceLock<Arc<KeyStore>> = OnceLock::new();
 static VPN: OnceLock<Arc<dyn EgressDialer>> = OnceLock::new();
 static METRICS: OnceLock<Arc<Metrics>> = OnceLock::new();
 static CONTEXT: OnceLock<laravel::context::Context> = OnceLock::new();
+static LAST_SYNCED_TOKENS: OnceLock<std::sync::Mutex<Vec<u8>>> = OnceLock::new();
 
 pub fn set_context(ctx: laravel::context::Context) {
     let _ = CONTEXT.set(ctx);
@@ -123,9 +124,19 @@ pub async fn sync_db_to_file_with(cfg: &Config) -> laravel::Result<usize> {
         })
         .collect();
     let count = keys.len();
-    TokenFile { keys }
-        .save(&cfg.tokens_file)
+    let file = TokenFile { keys };
+    let serialized = serde_json::to_vec_pretty(&file).unwrap_or_default();
+    let cache = LAST_SYNCED_TOKENS.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    if let Ok(guard) = cache.lock()
+        && *guard == serialized
+    {
+        return Ok(count);
+    }
+    file.save(&cfg.tokens_file)
         .map_err(|e| laravel::Error::msg(e.to_string()))?;
+    if let Ok(mut guard) = cache.lock() {
+        *guard = serialized;
+    }
     if let Some(store) = KEYSTORE.get() {
         store.maybe_reload().await;
     }

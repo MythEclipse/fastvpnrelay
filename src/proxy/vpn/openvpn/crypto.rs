@@ -251,10 +251,27 @@ impl TlsCryptState {
     }
 }
 
+enum AeadPair {
+    Aes256Gcm {
+        enc: Box<Aes256Gcm>,
+        dec: Box<Aes256Gcm>,
+    },
+    Aes128Gcm {
+        enc: Box<Aes128Gcm>,
+        dec: Box<Aes128Gcm>,
+    },
+    ChaCha20Poly1305 {
+        enc: Box<ChaCha20Poly1305>,
+        dec: Box<ChaCha20Poly1305>,
+    },
+    None,
+}
+
 /// Data-channel encryption/decryption engine supporting AEAD (tag-before-ciphertext) and CBC+HMAC.
 pub struct DataChannelCipher {
     kind: CipherKind,
     digest: AuthDigest,
+    aead: AeadPair,
     enc_key: [u8; 32],
     dec_key: [u8; 32],
     enc_hmac: [u8; 64],
@@ -283,9 +300,30 @@ impl DataChannelCipher {
         dec_hmac.copy_from_slice(&key_material[192..256]);
         dec_implicit_iv.copy_from_slice(&key_material[192..200]);
 
+        let aead = match kind {
+            CipherKind::Aes256Gcm => AeadPair::Aes256Gcm {
+                enc: Box::new(Aes256Gcm::new(&enc_key.into())),
+                dec: Box::new(Aes256Gcm::new(&dec_key.into())),
+            },
+            CipherKind::Aes128Gcm => {
+                let ek: &[u8; 16] = enc_key[..16].try_into().unwrap();
+                let dk: &[u8; 16] = dec_key[..16].try_into().unwrap();
+                AeadPair::Aes128Gcm {
+                    enc: Box::new(Aes128Gcm::new(ek.into())),
+                    dec: Box::new(Aes128Gcm::new(dk.into())),
+                }
+            }
+            CipherKind::ChaCha20Poly1305 => AeadPair::ChaCha20Poly1305 {
+                enc: Box::new(ChaCha20Poly1305::new(&enc_key.into())),
+                dec: Box::new(ChaCha20Poly1305::new(&dec_key.into())),
+            },
+            _ => AeadPair::None,
+        };
+
         Self {
             kind,
             digest,
+            aead,
             enc_key,
             dec_key,
             enc_hmac,
@@ -300,9 +338,17 @@ impl DataChannelCipher {
         self.kind
     }
 
-    /// Encrypt an L3 IP packet (or ping payload).
+    /// Encrypt an L3 IP packet (or ping payload) using pre-initialized AEAD state
+    /// and a stack-allocated AAD buffer.
     /// `data_header` is `[opcode_keyid]` for `P_DATA_V1` or `[opcode_keyid, p0, p1, p2]` for `P_DATA_V2`.
     pub fn encrypt(&self, data_header: &[u8], payload: &[u8]) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(data_header.len() + 20 + payload.len());
+        self.encrypt_into(data_header, payload, &mut out)?;
+        Ok(out)
+    }
+
+    /// Append the encrypted OpenVPN data packet directly into `out`.
+    pub fn encrypt_into(&self, data_header: &[u8], payload: &[u8], out: &mut Vec<u8>) -> Result<()> {
         let mut pkt_id = self.next_pkt_id.fetch_add(1, Ordering::Relaxed);
         if pkt_id == 0 {
             pkt_id = self.next_pkt_id.fetch_add(1, Ordering::Relaxed);
@@ -314,48 +360,49 @@ impl DataChannelCipher {
             nonce[..4].copy_from_slice(&pkt_id_be);
             nonce[4..].copy_from_slice(&self.enc_implicit_iv);
 
-            // AAD: P_DATA_V2 includes [opcode_keyid || peer_id(3B) || packet_id(4B)];
-            // P_DATA_V1 includes [packet_id(4B)].
-            let mut aad = Vec::with_capacity(data_header.len() + 4);
-            if data_header.len() == 4 {
-                aad.extend_from_slice(data_header);
-            }
-            aad.extend_from_slice(&pkt_id_be);
-
-            let mut buf = payload.to_vec();
-            let tag_bytes: [u8; 16] = match self.kind {
-                CipherKind::Aes256Gcm => {
-                    let cipher = Aes256Gcm::new(&self.enc_key.into());
-                    let tag = cipher
-                        .encrypt_in_place_detached(GcmNonce::from_slice(&nonce), &aad, &mut buf)
-                        .map_err(|_| anyhow::anyhow!("AES-256-GCM encrypt failed"))?;
-                    tag.into()
-                }
-                CipherKind::Aes128Gcm => {
-                    let key: &[u8; 16] = self.enc_key[..16].try_into().unwrap();
-                    let cipher = Aes128Gcm::new(key.into());
-                    let tag = cipher
-                        .encrypt_in_place_detached(GcmNonce::from_slice(&nonce), &aad, &mut buf)
-                        .map_err(|_| anyhow::anyhow!("AES-128-GCM encrypt failed"))?;
-                    tag.into()
-                }
-                CipherKind::ChaCha20Poly1305 => {
-                    let cipher = ChaCha20Poly1305::new(&self.enc_key.into());
-                    let tag = cipher
-                        .encrypt_in_place_detached(ChaChaNonce::from_slice(&nonce), &aad, &mut buf)
-                        .map_err(|_| anyhow::anyhow!("ChaCha20-Poly1305 encrypt failed"))?;
-                    tag.into()
-                }
-                _ => unreachable!(),
+            // Stack-allocated AAD: P_DATA_V2 is [opcode_keyid || peer_id(3B) || packet_id(4B)];
+            // P_DATA_V1 is [packet_id(4B)].
+            let mut aad_buf = [0u8; 8];
+            let aad_len = if data_header.len() == 4 {
+                aad_buf[..4].copy_from_slice(data_header);
+                aad_buf[4..8].copy_from_slice(&pkt_id_be);
+                8
+            } else {
+                aad_buf[..4].copy_from_slice(&pkt_id_be);
+                4
             };
+            let aad = &aad_buf[..aad_len];
 
             // OpenVPN AEAD wire layout: [header || packet_id (4B) || tag (16B) || ciphertext]
-            let mut out = Vec::with_capacity(data_header.len() + 4 + 16 + buf.len());
+            let start = out.len();
+            out.reserve(data_header.len() + 4 + 16 + payload.len());
             out.extend_from_slice(data_header);
             out.extend_from_slice(&pkt_id_be);
-            out.extend_from_slice(&tag_bytes);
-            out.extend_from_slice(&buf);
-            Ok(out)
+            let tag_offset = out.len();
+            out.resize(tag_offset + 16, 0);
+            let ct_offset = out.len();
+            out.extend_from_slice(payload);
+
+            let tag_bytes: [u8; 16] = match &self.aead {
+                AeadPair::Aes256Gcm { enc, .. } => enc
+                    .encrypt_in_place_detached(GcmNonce::from_slice(&nonce), aad, &mut out[ct_offset..])
+                    .map_err(|_| anyhow::anyhow!("AES-256-GCM encrypt failed"))?
+                    .into(),
+                AeadPair::Aes128Gcm { enc, .. } => enc
+                    .encrypt_in_place_detached(GcmNonce::from_slice(&nonce), aad, &mut out[ct_offset..])
+                    .map_err(|_| anyhow::anyhow!("AES-128-GCM encrypt failed"))?
+                    .into(),
+                AeadPair::ChaCha20Poly1305 { enc, .. } => enc
+                    .encrypt_in_place_detached(ChaChaNonce::from_slice(&nonce), aad, &mut out[ct_offset..])
+                    .map_err(|_| anyhow::anyhow!("ChaCha20-Poly1305 encrypt failed"))?
+                    .into(),
+                AeadPair::None => {
+                    out.truncate(start);
+                    unreachable!()
+                }
+            };
+            out[tag_offset..ct_offset].copy_from_slice(&tag_bytes);
+            Ok(())
         } else {
             let mut plain = Vec::with_capacity(4 + payload.len() + 16);
             plain.extend_from_slice(&pkt_id_be);
@@ -372,11 +419,11 @@ impl DataChannelCipher {
             let hmac_len = self.digest.tag_len();
             let tag = compute_hmac(self.digest, &self.enc_hmac[..hmac_len], &iv_and_ct);
 
-            let mut out = Vec::with_capacity(data_header.len() + tag.len() + iv_and_ct.len());
+            out.reserve(data_header.len() + tag.len() + iv_and_ct.len());
             out.extend_from_slice(data_header);
             out.extend_from_slice(&tag);
             out.extend_from_slice(&iv_and_ct);
-            Ok(out)
+            Ok(())
         }
     }
 
@@ -394,48 +441,43 @@ impl DataChannelCipher {
             nonce[..4].copy_from_slice(pkt_id_be);
             nonce[4..].copy_from_slice(&self.dec_implicit_iv);
 
-            let mut aad = Vec::with_capacity(data_header.len() + 4);
-            if data_header.len() == 4 {
-                aad.extend_from_slice(data_header);
-            }
-            aad.extend_from_slice(pkt_id_be);
+            let mut aad_buf = [0u8; 8];
+            let aad_len = if data_header.len() == 4 {
+                aad_buf[..4].copy_from_slice(data_header);
+                aad_buf[4..8].copy_from_slice(pkt_id_be);
+                8
+            } else {
+                aad_buf[..4].copy_from_slice(pkt_id_be);
+                4
+            };
+            let aad = &aad_buf[..aad_len];
 
-            match self.kind {
-                CipherKind::Aes256Gcm => {
-                    let cipher = Aes256Gcm::new(&self.dec_key.into());
-                    cipher
-                        .decrypt_in_place_detached(
-                            GcmNonce::from_slice(&nonce),
-                            &aad,
-                            &mut buf,
-                            GcmTag::from_slice(tag_bytes),
-                        )
-                        .map_err(|_| anyhow::anyhow!("AES-256-GCM decrypt failed"))?;
-                }
-                CipherKind::Aes128Gcm => {
-                    let key: &[u8; 16] = self.dec_key[..16].try_into().unwrap();
-                    let cipher = Aes128Gcm::new(key.into());
-                    cipher
-                        .decrypt_in_place_detached(
-                            GcmNonce::from_slice(&nonce),
-                            &aad,
-                            &mut buf,
-                            GcmTag::from_slice(tag_bytes),
-                        )
-                        .map_err(|_| anyhow::anyhow!("AES-128-GCM decrypt failed"))?;
-                }
-                CipherKind::ChaCha20Poly1305 => {
-                    let cipher = ChaCha20Poly1305::new(&self.dec_key.into());
-                    cipher
-                        .decrypt_in_place_detached(
-                            ChaChaNonce::from_slice(&nonce),
-                            &aad,
-                            &mut buf,
-                            ChaChaTag::from_slice(tag_bytes),
-                        )
-                        .map_err(|_| anyhow::anyhow!("ChaCha20-Poly1305 decrypt failed"))?;
-                }
-                _ => unreachable!(),
+            match &self.aead {
+                AeadPair::Aes256Gcm { dec, .. } => dec
+                    .decrypt_in_place_detached(
+                        GcmNonce::from_slice(&nonce),
+                        aad,
+                        &mut buf,
+                        GcmTag::from_slice(tag_bytes),
+                    )
+                    .map_err(|_| anyhow::anyhow!("AES-256-GCM decrypt failed"))?,
+                AeadPair::Aes128Gcm { dec, .. } => dec
+                    .decrypt_in_place_detached(
+                        GcmNonce::from_slice(&nonce),
+                        aad,
+                        &mut buf,
+                        GcmTag::from_slice(tag_bytes),
+                    )
+                    .map_err(|_| anyhow::anyhow!("AES-128-GCM decrypt failed"))?,
+                AeadPair::ChaCha20Poly1305 { dec, .. } => dec
+                    .decrypt_in_place_detached(
+                        ChaChaNonce::from_slice(&nonce),
+                        aad,
+                        &mut buf,
+                        ChaChaTag::from_slice(tag_bytes),
+                    )
+                    .map_err(|_| anyhow::anyhow!("ChaCha20-Poly1305 decrypt failed"))?,
+                AeadPair::None => unreachable!(),
             }
             Ok(buf)
         } else {

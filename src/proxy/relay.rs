@@ -863,8 +863,8 @@ pub(crate) fn configure_stream(stream: &TcpStream) {
         .with_interval(Duration::from_secs(10))
         .with_retries(3);
     let _ = s.set_tcp_keepalive(&ka);
-    let _ = s.set_send_buffer_size(65_536);
-    let _ = s.set_recv_buffer_size(65_536);
+    let _ = s.set_send_buffer_size(262_144);
+    let _ = s.set_recv_buffer_size(262_144);
 }
 
 #[cfg(test)]

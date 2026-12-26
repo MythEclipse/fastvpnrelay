@@ -84,7 +84,7 @@ impl OpenVpnTunnel {
                 let stream = TcpStream::connect(addr)
                     .await
                     .with_context(|| format!("TCP connecting to OpenVPN {addr}"))?;
-                let _ = stream.set_nodelay(true);
+                crate::proxy::relay::configure_stream(&stream);
                 OvpnTransport::Tcp(stream)
             }
             OvpnProto::Udp => {
@@ -317,8 +317,8 @@ impl OpenVpnTunnel {
             vec![P_DATA_V1 << 3]
         };
 
-        let (tun_in_tx, tun_in_rx) = mpsc::channel::<Vec<u8>>(512);
-        let (tun_out_tx, mut tun_out_rx) = mpsc::channel::<Vec<u8>>(512);
+        let (tun_in_tx, tun_in_rx) = mpsc::channel::<Vec<u8>>(2048);
+        let (tun_out_tx, mut tun_out_rx) = mpsc::channel::<Vec<u8>>(2048);
         let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Vec<u8>>(32);
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let alive = Arc::new(AtomicBool::new(true));
@@ -335,17 +335,55 @@ impl OpenVpnTunnel {
         tokio::spawn(async move {
             let mut ping_tick = tokio::time::interval(Duration::from_secs(ping_secs));
             ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let is_tcp = writer.is_tcp();
+            let mut tx_buf = Vec::with_capacity(32_768);
             loop {
                 tokio::select! {
                     _ = shutdown_rx.changed() => break,
                     pkt = tun_out_rx.recv() => {
-                        let Some(ip_pkt) = pkt else { break };
-                        let framed = compression.wrap(&ip_pkt);
-                        if let Ok(enc) = tx_cipher.encrypt(&tx_header, &framed)
-                            && let Err(err) = writer.send_packet(&enc).await
-                        {
-                            tracing::warn!(profile = %tx_profile, error = %err, "OpenVPN TX send failed");
-                            break;
+                        let Some(first) = pkt else { break };
+                        if is_tcp {
+                            tx_buf.clear();
+                            let framed = compression.wrap(&first);
+                            let len_pos = tx_buf.len();
+                            tx_buf.extend_from_slice(&[0, 0]);
+                            if tx_cipher.encrypt_into(&tx_header, &framed, &mut tx_buf).is_ok() {
+                                let plen = (tx_buf.len() - len_pos - 2) as u16;
+                                tx_buf[len_pos..len_pos + 2].copy_from_slice(&plen.to_be_bytes());
+                            } else {
+                                tx_buf.truncate(len_pos);
+                            }
+                            // Batch up to 16 additional ready packets into one write syscall.
+                            for _ in 0..16 {
+                                if tx_buf.len() >= 28_672 {
+                                    break;
+                                }
+                                let Ok(next) = tun_out_rx.try_recv() else { break };
+                                let framed = compression.wrap(&next);
+                                let lp = tx_buf.len();
+                                tx_buf.extend_from_slice(&[0, 0]);
+                                if tx_cipher.encrypt_into(&tx_header, &framed, &mut tx_buf).is_ok() {
+                                    let plen = (tx_buf.len() - lp - 2) as u16;
+                                    tx_buf[lp..lp + 2].copy_from_slice(&plen.to_be_bytes());
+                                } else {
+                                    tx_buf.truncate(lp);
+                                }
+                            }
+                            if !tx_buf.is_empty()
+                                && let Err(err) = writer.write_raw(&tx_buf).await
+                            {
+                                tracing::warn!(profile = %tx_profile, error = %err, "OpenVPN TX send failed");
+                                break;
+                            }
+                        } else {
+                            let framed = compression.wrap(&first);
+                            tx_buf.clear();
+                            if tx_cipher.encrypt_into(&tx_header, &framed, &mut tx_buf).is_ok()
+                                && let Err(err) = writer.send_packet(&tx_buf).await
+                            {
+                                tracing::warn!(profile = %tx_profile, error = %err, "OpenVPN TX send failed");
+                                break;
+                            }
                         }
                     }
                     ctrl = ctrl_rx.recv() => {
@@ -397,8 +435,8 @@ impl OpenVpnTunnel {
                         match rx_cipher.decrypt(hdr, &recv_buf[4..n]) {
                             Ok(pt) => {
                                 let inner = compression.unwrap(&pt);
-                                if inner != OVPN_PING_PAYLOAD {
-                                    let _ = tun_in_tx.try_send(inner.to_vec());
+                                if inner != OVPN_PING_PAYLOAD && tun_in_tx.send(inner.to_vec()).await.is_err() {
+                                    break;
                                 }
                             }
                             Err(err) => {
@@ -414,8 +452,8 @@ impl OpenVpnTunnel {
                         match rx_cipher.decrypt(hdr, &recv_buf[1..n]) {
                             Ok(pt) => {
                                 let inner = compression.unwrap(&pt);
-                                if inner != OVPN_PING_PAYLOAD {
-                                    let _ = tun_in_tx.try_send(inner.to_vec());
+                                if inner != OVPN_PING_PAYLOAD && tun_in_tx.send(inner.to_vec()).await.is_err() {
+                                    break;
                                 }
                             }
                             Err(err) => {
