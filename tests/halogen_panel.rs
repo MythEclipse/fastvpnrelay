@@ -60,3 +60,60 @@ async fn unverified_user_cannot_open_panel(app: Application) -> laravel::Result<
     );
     Ok(())
 }
+
+#[laravel::test]
+async fn usage_stats_api_returns_real_aggregated_data(app: Application) -> laravel::Result<()> {
+    use app::models::RelayUsage;
+    use laravel::model::create;
+
+    let mut user = User::factory().create().await?;
+    user.update().email_verified_at(laravel::now()).await?;
+
+    let key = RelayKey::factory().create().await?;
+    create!(RelayUsage {
+        relay_key_id: Some(key.id),
+        key_name: key.name.clone(),
+        method: "CONNECT",
+        host: "example.com",
+        port: 443,
+        allowed: true,
+        bytes_in: 1200,
+        bytes_out: 4800,
+    })
+    .await?;
+    create!(RelayUsage {
+        relay_key_id: None::<i64>,
+        key_name: "public",
+        method: "CONNECT",
+        host: "blocked.local",
+        port: 22,
+        allowed: false,
+        reason: Some("blocked_destination"),
+        bytes_in: 0,
+        bytes_out: 0,
+    })
+    .await?;
+
+    let response = app.get("/admin/api/usage-stats?period=all").acting_as(&user).await;
+    response.assert_ok();
+    let json: serde_json::Value = serde_json::from_str(&response.text()).expect("valid JSON");
+    assert_eq!(json["totals"]["totalRequests"], 2);
+    assert_eq!(json["totals"]["allowedRequests"], 1);
+    assert_eq!(json["totals"]["deniedRequests"], 1);
+    assert_eq!(json["totals"]["bytesIn"], 1200);
+    assert_eq!(json["totals"]["bytesOut"], 4800);
+    assert_eq!(json["errorBreakdown"][0]["reason"], "blocked_destination");
+    assert_eq!(json["recentRequests"].as_array().unwrap().len(), 2);
+    Ok(())
+}
+
+#[laravel::test]
+async fn unverified_user_cannot_read_usage_stats_api(app: Application) -> laravel::Result<()> {
+    let user = User::factory().unverified().create().await?;
+    let response = app.get("/admin/api/usage-stats?period=24h").acting_as(&user).await;
+    assert!(
+        !response.status().is_success(),
+        "unverified user must not read usage stats API"
+    );
+    Ok(())
+}

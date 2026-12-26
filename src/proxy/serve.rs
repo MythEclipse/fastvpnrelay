@@ -47,6 +47,7 @@ pub async fn run() -> Result<()> {
     ));
     db_sync::init(Arc::clone(&cfg), Arc::clone(&keys), Arc::clone(&rotator));
     let relay = Relay::new((*cfg).clone(), keys, Arc::clone(&rotator));
+    db_sync::set_metrics(Arc::clone(&relay.metrics));
     // Boot Laravel once and re-use its axum router on the public TLS port.
     let app = crate::configure().create();
     app.boot().await.map_err(|e| anyhow::anyhow!("{e}"))?;

@@ -333,6 +333,10 @@ impl Relay {
     where
         S: AsyncReadExt + AsyncWriteExt + Unpin + Send,
     {
+        Metrics::inc(&self.metrics.requests);
+        self.metrics.active.fetch_add(1, Ordering::Relaxed);
+        let _active_guard = ActiveGuard(Arc::clone(&self.metrics));
+
         let _ = tokio::time::timeout(
             Duration::from_secs(self.cfg.connect_timeout_secs),
             self.handle_inner(client, peer, is_tls, Some(head)),

@@ -13,11 +13,13 @@ use laravel::model::create;
 use crate::models::{RelayKey, RelayUsage};
 use crate::proxy::auth::{KeyRecord, KeyStore, TokenFile};
 use crate::proxy::config::Config;
+use crate::proxy::relay::Metrics;
 use crate::proxy::rotation::Rotator;
 
 static CONFIG: OnceLock<Arc<Config>> = OnceLock::new();
 static KEYSTORE: OnceLock<Arc<KeyStore>> = OnceLock::new();
 static ROTATOR: OnceLock<Arc<Rotator>> = OnceLock::new();
+static METRICS: OnceLock<Arc<Metrics>> = OnceLock::new();
 static CONTEXT: OnceLock<laravel::context::Context> = OnceLock::new();
 
 pub fn set_context(ctx: laravel::context::Context) {
@@ -26,6 +28,10 @@ pub fn set_context(ctx: laravel::context::Context) {
 
 pub fn set_config(cfg: Arc<Config>) {
     let _ = CONFIG.set(cfg);
+}
+
+pub fn set_metrics(metrics: Arc<Metrics>) {
+    let _ = METRICS.set(metrics);
 }
 
 pub fn init(cfg: Arc<Config>, keys: Arc<KeyStore>, rotator: Arc<Rotator>) {
@@ -44,6 +50,10 @@ pub fn keystore() -> Option<&'static Arc<KeyStore>> {
 
 pub fn rotator() -> Option<&'static Arc<Rotator>> {
     ROTATOR.get()
+}
+
+pub fn metrics() -> Option<&'static Arc<Metrics>> {
+    METRICS.get()
 }
 
 /// Import keys from a legacy `tokens.json` into SQLite once, so upgrading an

@@ -51,6 +51,10 @@ public client ──(TLS + relay token)──▶ fastvpnrelay :18443
   rebinding). Default-denied ports: SSH, SMTP, IMAP, MySQL, Postgres, Redis.
 - Per-token rate limit (rpm), concurrency cap, global connection cap,
   hot key reload (revocation takes effect without restart).
+- Public no-auth mode is enabled by default (`public_no_auth = true`) and shares
+  a global combined bandwidth cap (`public_bandwidth_bytes_per_sec = 524288`,
+  512 KiB/s). Clients that present a valid relay token bypass the bandwidth cap
+  (unlimited bandwidth); invalid or revoked tokens are still rejected with `407`.
 - Optional VPN exit rotation through the loopback watchdog at
   `127.0.0.1:18889/rotate` with cooldown and in-flight deduplication.
 
@@ -76,13 +80,29 @@ sudo FASTVPNRELAY_CONFIG=/etc/fastvpnrelay/config.toml \
 
 ## Usage
 
+### Public (no auth, 512 KiB/s global bandwidth cap)
+
+Requests without a token are accepted when `public_no_auth = true` and share a
+global bandwidth limit (`public_bandwidth_bytes_per_sec = 524288`, ~4.2 Mbps).
+
+```bash
+# Client (curl)
+curl -x https://relay.asepharyana.my.id:18443 https://api.ipify.org
+
+# Generic environment
+export HTTPS_PROXY=https://relay.asepharyana.my.id:18443
+export ALL_PROXY=$HTTPS_PROXY
+```
+
+### Authenticated (unlimited bandwidth, per-key RPM & concurrency caps)
+
 ```bash
 # Client (curl)
 curl -x https://relay.asepharyana.my.id:18443 \
      -U "relay:$RELAY_TOKEN" https://api.ipify.org
 
 # Generic environment
-export HTTPS_PROXY=https://relay.asepharyana.my.id:18443
+export HTTPS_PROXY="https://relay:${RELAY_TOKEN}@relay.asepharyana.my.id:18443"
 export ALL_PROXY=$HTTPS_PROXY
 ```
 
