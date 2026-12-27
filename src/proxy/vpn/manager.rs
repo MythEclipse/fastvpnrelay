@@ -193,9 +193,15 @@ impl VpnManager {
     }
 
     async fn refresh_profiles(&self) -> Vec<PathBuf> {
-        let list = discover_profiles(&self.cfg.vpn_profiles_dir, self.cfg.vpn_protocol);
-        *self.profiles.write().await = list.clone();
-        list
+        let all = discover_profiles(&self.cfg.vpn_profiles_dir, self.cfg.vpn_protocol);
+        let filtered = filter_profiles(
+            all,
+            &self.cfg.vpn_allowed_regions,
+            &self.cfg.vpn_blocked_regions,
+            self.cfg.vpn_exclude_virtual,
+        );
+        *self.profiles.write().await = filtered.clone();
+        filtered
     }
 
     async fn connect_profile(&self, path: &Path) -> Result<ActiveTunnel> {
@@ -381,6 +387,9 @@ impl EgressDialer for VpnManager {
                 "protocol": self.protocol(),
                 "profile": profile,
                 "profiles_available": profiles_available,
+                "allowed_regions": self.cfg.vpn_allowed_regions,
+                "blocked_regions": self.cfg.vpn_blocked_regions,
+                "exclude_virtual": self.cfg.vpn_exclude_virtual,
                 "local_ip": local_ip,
                 "exit_ip": exit_ip,
                 "host_ip": host_ip,
@@ -431,4 +440,127 @@ pub fn discover_profiles(dir: &Path, protocol: VpnProtocol) -> Vec<PathBuf> {
         .collect();
     paths.sort();
     paths
+}
+
+/// Extract a 2-letter uppercase country/region code from a VPN profile filename
+/// (e.g. `NCVPN-AE-Dubai-TCP.ovpn` -> `Some("AE")`, `SG-Singapore.conf` -> `Some("SG")`).
+pub fn profile_region(path: &Path) -> Option<String> {
+    let stem = path.file_stem()?.to_str()?;
+    let trimmed = stem
+        .strip_prefix("NCVPN-")
+        .or_else(|| stem.strip_prefix("ncvpn-"))
+        .unwrap_or(stem);
+    let code = trimmed.split(['-', '_', ' ']).next()?;
+    if code.len() == 2 && code.bytes().all(|b| b.is_ascii_alphabetic()) {
+        Some(code.to_ascii_uppercase())
+    } else {
+        None
+    }
+}
+
+/// Filter VPN profiles by allowed regions, blocked regions, and virtual-location flag.
+/// Falls back to the unfiltered list if the filter would remove every available profile.
+pub fn filter_profiles(
+    all: Vec<PathBuf>,
+    allowed: &[String],
+    blocked: &[String],
+    exclude_virtual: bool,
+) -> Vec<PathBuf> {
+    if allowed.is_empty() && blocked.is_empty() && !exclude_virtual {
+        return all;
+    }
+    let filtered: Vec<PathBuf> = all
+        .iter()
+        .filter(|path| {
+            if exclude_virtual {
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if name.contains("virtual") {
+                    return false;
+                }
+            }
+            let region = profile_region(path);
+            if !allowed.is_empty() {
+                let Some(ref code) = region else {
+                    return false;
+                };
+                if !allowed.iter().any(|a| a.eq_ignore_ascii_case(code)) {
+                    return false;
+                }
+            }
+            if !blocked.is_empty()
+                && let Some(ref code) = region
+                && blocked.iter().any(|b| b.eq_ignore_ascii_case(code))
+            {
+                return false;
+            }
+            true
+        })
+        .cloned()
+        .collect();
+    if filtered.is_empty() && !all.is_empty() {
+        tracing::warn!(
+            total = all.len(),
+            ?allowed,
+            ?blocked,
+            exclude_virtual,
+            "VPN region filter matched zero profiles; falling back to all profiles"
+        );
+        return all;
+    }
+    filtered
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_profile_region_codes() {
+        assert_eq!(
+            profile_region(Path::new("/etc/fastvpnrelay/profiles/NCVPN-AE-Dubai-TCP.ovpn")).as_deref(),
+            Some("AE")
+        );
+        assert_eq!(
+            profile_region(Path::new("NCVPN-BA-Sarajevo - Virtual-TCP.ovpn")).as_deref(),
+            Some("BA")
+        );
+        assert_eq!(profile_region(Path::new("sg-singapore.conf")).as_deref(), Some("SG"));
+        assert_eq!(profile_region(Path::new("custom.ovpn")), None);
+    }
+
+    #[test]
+    fn filters_profiles_by_allowed_blocked_virtual_with_fallback() {
+        let all = vec![
+            PathBuf::from("NCVPN-AE-Dubai-TCP.ovpn"),
+            PathBuf::from("NCVPN-AU-Sydney-TCP.ovpn"),
+            PathBuf::from("NCVPN-AZ-Baku - Virtual-TCP.ovpn"),
+            PathBuf::from("NCVPN-SG-Singapore-TCP.ovpn"),
+        ];
+
+        let allowed = filter_profiles(all.clone(), &["AE".into(), "SG".into()], &[], false);
+        assert_eq!(
+            allowed,
+            vec![
+                PathBuf::from("NCVPN-AE-Dubai-TCP.ovpn"),
+                PathBuf::from("NCVPN-SG-Singapore-TCP.ovpn"),
+            ]
+        );
+
+        let blocked_and_no_virtual = filter_profiles(all.clone(), &[], &["AU".into()], true);
+        assert_eq!(
+            blocked_and_no_virtual,
+            vec![
+                PathBuf::from("NCVPN-AE-Dubai-TCP.ovpn"),
+                PathBuf::from("NCVPN-SG-Singapore-TCP.ovpn"),
+            ]
+        );
+
+        // Empty match falls back to all profiles so VPN cannot strand itself.
+        let fallback = filter_profiles(all.clone(), &["ZZ".into()], &[], false);
+        assert_eq!(fallback, all);
+    }
 }
