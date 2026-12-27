@@ -156,10 +156,17 @@ pub struct RateConfig {
 #[derive(Debug)]
 struct KeyState {
     record: KeyRecord,
+    digest: [u8; 32],
     window_start: Instant,
     used: u32,
     active: usize,
     rate: RateConfig,
+}
+
+fn decode_hash(hex_hash: &str) -> Option<[u8; 32]> {
+    let mut out = [0u8; 32];
+    hex::decode_to_slice(hex_hash, &mut out).ok()?;
+    Some(out)
 }
 
 /// Hot-reloadable key store with per-key rate limiting and concurrency caps.
@@ -184,6 +191,10 @@ impl KeyStore {
             if !record.enabled {
                 continue;
             }
+            let Some(digest) = decode_hash(&record.token_hash) else {
+                tracing::warn!(key = %record.name, "skipping API key with invalid SHA-256 hash");
+                continue;
+            };
             let rate = RateConfig {
                 rpm: record.rpm.unwrap_or(default_rate.rpm).max(1),
                 max_concurrent: record.max_concurrent.unwrap_or(default_rate.max_concurrent).max(1),
@@ -192,6 +203,7 @@ impl KeyStore {
                 record.token_hash.clone(),
                 KeyState {
                     record,
+                    digest,
                     window_start: Instant::now(),
                     used: 0,
                     active: 0,
@@ -221,6 +233,10 @@ impl KeyStore {
                     if !record.enabled {
                         continue;
                     }
+                    let Some(digest) = decode_hash(&record.token_hash) else {
+                        tracing::warn!(key = %record.name, "skipping API key with invalid SHA-256 hash");
+                        continue;
+                    };
                     let rate = RateConfig {
                         rpm: record.rpm.unwrap_or(self.default_rate.rpm).max(1),
                         max_concurrent: record.max_concurrent.unwrap_or(self.default_rate.max_concurrent).max(1),
@@ -230,6 +246,7 @@ impl KeyStore {
                         record.token_hash.clone(),
                         KeyState {
                             record,
+                            digest,
                             window_start: existing.as_ref().map(|e| e.window_start).unwrap_or_else(Instant::now),
                             used: existing.as_ref().map(|e| e.used).unwrap_or(0),
                             active: existing.as_ref().map(|e| e.active).unwrap_or(0),
@@ -255,22 +272,21 @@ impl KeyStore {
     /// Authenticate and consume one request slot. Returns the matched key name
     /// and an RAII guard releasing the concurrency slot on drop.
     pub async fn authorize(&self, token: &str, global: Arc<Semaphore>) -> Result<Authorized, AuthError> {
-        // Always scan all keys so comparison time does not depend on which key matched.
-        let digest = Sha256::digest(token.as_bytes());
+        // Always scan all keys using pre-decoded digests so comparison time
+        // does not depend on which key matched and no hex decoding allocates per request.
+        let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
         let mut state = self.state.lock().await;
         let mut matched: Option<String> = None;
         for (hash, key) in &state.keys {
-            let a = hex::decode(hash).unwrap_or_default();
-            if bool::from(a.as_slice().ct_eq(digest.as_slice())) {
-                matched = Some(key.record.name.clone());
+            if bool::from(key.digest.ct_eq(&digest)) {
+                matched = Some(hash.clone());
             }
         }
-        let Some(name) = matched else {
+        let Some(key_hash) = matched else {
             return Err(AuthError::Unauthorized);
         };
-        // HashMap lookup is safe now; re-check the same hash under the lock.
-        let key_hash = hash_token(token);
         let key = state.keys.get_mut(&key_hash).ok_or(AuthError::Unauthorized)?;
+        let name = key.record.name.clone();
 
         let now = Instant::now();
         if now.duration_since(key.window_start) >= Duration::from_secs(60) {

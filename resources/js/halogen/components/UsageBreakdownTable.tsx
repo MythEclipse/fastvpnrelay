@@ -6,6 +6,11 @@ import { formatBytes, formatCount, formatTimeAgo } from '../utils/format';
 type ViewMode = 'key' | 'host';
 type SortField = 'requests' | 'allowed' | 'denied' | 'bytesIn' | 'bytesOut' | 'totalBytes' | 'lastUsed';
 
+function SortIcon({ active, desc }: { active: boolean; desc: boolean }) {
+    if (!active) return null;
+    return desc ? <ArrowDown className="ml-1 inline size-3" /> : <ArrowUp className="ml-1 inline size-3" />;
+}
+
 interface UsageBreakdownTableProps {
     byKey: KeyUsageRow[];
     byHost: HostUsageRow[];
@@ -45,15 +50,6 @@ export function UsageBreakdownTable({ byKey, byHost }: UsageBreakdownTableProps)
             return sortDesc ? -cmp : cmp;
         });
     }, [byKey, byHost, view, query, sortField, sortDesc]);
-
-    const SortIcon = ({ field }: { field: SortField }) =>
-        sortField === field ? (
-            sortDesc ? (
-                <ArrowDown className="ml-1 inline size-3" />
-            ) : (
-                <ArrowUp className="ml-1 inline size-3" />
-            )
-        ) : null;
 
     return (
         <div className="flex min-w-0 flex-col gap-3 rounded-[14px] border border-border-subtle bg-surface p-4">
@@ -105,49 +101,49 @@ export function UsageBreakdownTable({ byKey, byHost }: UsageBreakdownTableProps)
                                 onClick={() => handleSort('requests')}
                             >
                                 Requests
-                                <SortIcon field="requests" />
+                                <SortIcon active={sortField === 'requests'} desc={sortDesc} />
                             </th>
                             <th
                                 className="cursor-pointer px-2 py-2 text-right font-semibold hover:text-text-main"
                                 onClick={() => handleSort('allowed')}
                             >
                                 Allowed
-                                <SortIcon field="allowed" />
+                                <SortIcon active={sortField === 'allowed'} desc={sortDesc} />
                             </th>
                             <th
                                 className="cursor-pointer px-2 py-2 text-right font-semibold hover:text-text-main"
                                 onClick={() => handleSort('denied')}
                             >
                                 Denied
-                                <SortIcon field="denied" />
+                                <SortIcon active={sortField === 'denied'} desc={sortDesc} />
                             </th>
                             <th
                                 className="cursor-pointer px-2 py-2 text-right font-semibold hover:text-text-main"
                                 onClick={() => handleSort('bytesIn')}
                             >
                                 Upload
-                                <SortIcon field="bytesIn" />
+                                <SortIcon active={sortField === 'bytesIn'} desc={sortDesc} />
                             </th>
                             <th
                                 className="cursor-pointer px-2 py-2 text-right font-semibold hover:text-text-main"
                                 onClick={() => handleSort('bytesOut')}
                             >
                                 Download
-                                <SortIcon field="bytesOut" />
+                                <SortIcon active={sortField === 'bytesOut'} desc={sortDesc} />
                             </th>
                             <th
                                 className="cursor-pointer px-2 py-2 text-right font-semibold hover:text-text-main"
                                 onClick={() => handleSort('totalBytes')}
                             >
                                 Total
-                                <SortIcon field="totalBytes" />
+                                <SortIcon active={sortField === 'totalBytes'} desc={sortDesc} />
                             </th>
                             <th
                                 className="cursor-pointer py-2 pl-2 text-right font-semibold hover:text-text-main"
                                 onClick={() => handleSort('lastUsed')}
                             >
                                 Last Used
-                                <SortIcon field="lastUsed" />
+                                <SortIcon active={sortField === 'lastUsed'} desc={sortDesc} />
                             </th>
                         </tr>
                     </thead>

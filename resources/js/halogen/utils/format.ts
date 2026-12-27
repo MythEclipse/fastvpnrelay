@@ -18,10 +18,10 @@ export function formatCount(value: number): string {
     return Math.round(value).toString();
 }
 
-export function formatTimeAgo(timestamp: string): string {
+export function formatTimeAgo(timestamp: string, nowMs: number = Date.now()): string {
     const ms = new Date(timestamp).getTime();
     if (!Number.isFinite(ms)) return '—';
-    const diff = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+    const diff = Math.max(0, Math.floor((nowMs - ms) / 1000));
     if (diff < 60) return `${diff}s ago`;
     if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
     if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
