@@ -61,13 +61,21 @@ impl Metrics {
     }
 }
 
+const TLS_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+
+struct TlsMtimeState {
+    mtimes: Option<(SystemTime, SystemTime)>,
+    last_checked: Option<std::time::Instant>,
+}
+
 /// Hot-reloadable rustls server configuration. Certificates are managed by
-/// Caddy; checking mtimes on each accept picks up renewals without a restart.
+/// Caddy; checking mtimes periodically picks up renewals without a restart
+/// while avoiding blocking `stat` syscalls on every accepted connection.
 pub struct TlsState {
     cert_path: std::path::PathBuf,
     key_path: std::path::PathBuf,
     config: RwLock<Option<Arc<rustls::ServerConfig>>>,
-    mtimes: Mutex<Option<(SystemTime, SystemTime)>>,
+    state: Mutex<TlsMtimeState>,
 }
 
 impl TlsState {
@@ -76,22 +84,32 @@ impl TlsState {
             cert_path,
             key_path,
             config: RwLock::new(None),
-            mtimes: Mutex::new(None),
+            state: Mutex::new(TlsMtimeState {
+                mtimes: None,
+                last_checked: None,
+            }),
         })
     }
 
     pub async fn current(&self) -> Result<Option<Arc<rustls::ServerConfig>>> {
+        let mut state = self.state.lock().await;
+        let now = std::time::Instant::now();
+        if let Some(last_checked) = state.last_checked
+            && now.duration_since(last_checked) < TLS_CHECK_INTERVAL
+        {
+            return Ok(self.config.read().await.clone());
+        }
+        state.last_checked = Some(now);
         let cert_mtime = std::fs::metadata(&self.cert_path).and_then(|m| m.modified()).ok();
         let key_mtime = std::fs::metadata(&self.key_path).and_then(|m| m.modified()).ok();
-        let mut last = self.mtimes.lock().await;
         if let (Some(c), Some(k)) = (cert_mtime, key_mtime) {
-            if *last == Some((c, k)) {
+            if state.mtimes == Some((c, k)) {
                 return Ok(self.config.read().await.clone());
             }
             let loaded = load_server_config(&self.cert_path, &self.key_path)?;
             tracing::info!("loaded/reloaded TLS certificate");
             *self.config.write().await = Some(Arc::clone(&loaded));
-            *last = Some((c, k));
+            state.mtimes = Some((c, k));
             return Ok(Some(loaded));
         }
         // Missing files: keep serving the previous config if we had one.
@@ -675,35 +693,48 @@ fn rewrite_request_head(
     target: &Target,
     headers: &[httparse::Header<'_>],
 ) -> Result<String> {
-    let mut out = format!("{method} {origin_path} HTTP/1.1\r\n");
-    let mut hop = Vec::new();
+    let mut out = String::with_capacity(256);
+    out.push_str(method);
+    out.push(' ');
+    out.push_str(origin_path);
+    out.push_str(" HTTP/1.1\r\n");
+
+    let mut hop: Vec<&str> = Vec::new();
     for h in headers {
         if h.name.eq_ignore_ascii_case("connection")
             && let Ok(v) = std::str::from_utf8(h.value)
         {
             for token in v.split(',') {
-                hop.push(token.trim().to_ascii_lowercase());
+                let trimmed = token.trim();
+                if !trimmed.is_empty() {
+                    hop.push(trimmed);
+                }
             }
         }
     }
     for h in headers {
-        let name = h.name.to_ascii_lowercase();
-        if name == "connection"
-            || name == "proxy-authorization"
-            || name == "proxy-connection"
-            || name == "proxy-authenticate"
-            || name == "keep-alive"
-            || name == "te"
-            || name == "trailer"
-            || hop.contains(&name)
+        let name = h.name;
+        if name.eq_ignore_ascii_case("connection")
+            || name.eq_ignore_ascii_case("proxy-authorization")
+            || name.eq_ignore_ascii_case("proxy-connection")
+            || name.eq_ignore_ascii_case("proxy-authenticate")
+            || name.eq_ignore_ascii_case("keep-alive")
+            || name.eq_ignore_ascii_case("te")
+            || name.eq_ignore_ascii_case("trailer")
+            || hop.iter().any(|token| token.eq_ignore_ascii_case(name))
         {
             continue;
         }
         let value = std::str::from_utf8(h.value).context("non-UTF8 header value")?;
-        out.push_str(&format!("{}: {}\r\n", h.name, value.trim()));
+        out.push_str(name);
+        out.push_str(": ");
+        out.push_str(value.trim());
+        out.push_str("\r\n");
     }
     if !headers.iter().any(|h| h.name.eq_ignore_ascii_case("host")) {
-        out.push_str(&format!("Host: {}\r\n", target.authority()));
+        out.push_str("Host: ");
+        out.push_str(&target.authority());
+        out.push_str("\r\n");
     }
     out.push_str("\r\n");
     Ok(out)
