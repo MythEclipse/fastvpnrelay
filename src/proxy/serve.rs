@@ -170,7 +170,8 @@ async fn handle_tls_connection(
         req.map(axum::body::Body::new)
     });
     let io = PrefixedIo {
-        prefix: head.0.into_iter(),
+        prefix: head.0,
+        offset: 0,
         inner: tls,
     };
     let _ = http1::Builder::new()
@@ -183,7 +184,8 @@ async fn handle_tls_connection(
 /// AsyncRead that replays already-read head bytes before delegating to the
 /// underlying TLS stream, preserving any pipelined request body bytes.
 struct PrefixedIo<S> {
-    prefix: std::vec::IntoIter<u8>,
+    prefix: Vec<u8>,
+    offset: usize,
     inner: S,
 }
 
@@ -193,10 +195,16 @@ impl<S: AsyncRead + Unpin> AsyncRead for PrefixedIo<S> {
         cx: &mut TaskContext<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        if !self.prefix.as_slice().is_empty() {
-            let take = buf.remaining().min(self.prefix.as_slice().len());
-            let bytes: Vec<u8> = self.prefix.by_ref().take(take).collect();
-            buf.put_slice(&bytes);
+        if self.offset < self.prefix.len() {
+            let remaining = self.prefix.len() - self.offset;
+            let take = buf.remaining().min(remaining);
+            let end = self.offset + take;
+            buf.put_slice(&self.prefix[self.offset..end]);
+            self.offset = end;
+            if self.offset >= self.prefix.len() {
+                self.prefix = Vec::new();
+                self.offset = 0;
+            }
             return Poll::Ready(Ok(()));
         }
         Pin::new(&mut self.inner).poll_read(cx, buf)

@@ -1,5 +1,6 @@
 //! OpenVPN control-channel framing, transport (TCP/UDP), TLS verifier, and `PUSH_REPLY` parser.
 
+use std::borrow::Cow;
 use std::io::BufReader;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -238,23 +239,23 @@ pub enum CompressionMode {
 }
 
 impl CompressionMode {
-    pub fn wrap(self, payload: &[u8]) -> Vec<u8> {
+    pub fn wrap<'a>(self, payload: &'a [u8]) -> Cow<'a, [u8]> {
         match self {
-            Self::None => payload.to_vec(),
+            Self::None => Cow::Borrowed(payload),
             Self::StubV1 => {
                 let mut out = Vec::with_capacity(1 + payload.len());
                 out.push(0xfa);
                 out.extend_from_slice(payload);
-                out
+                Cow::Owned(out)
             }
             Self::StubV2 => {
                 if payload.first() == Some(&0x50) {
                     let mut out = Vec::with_capacity(2 + payload.len());
                     out.extend_from_slice(&[0x50, 0xfa]);
                     out.extend_from_slice(payload);
-                    out
+                    Cow::Owned(out)
                 } else {
-                    payload.to_vec()
+                    Cow::Borrowed(payload)
                 }
             }
         }

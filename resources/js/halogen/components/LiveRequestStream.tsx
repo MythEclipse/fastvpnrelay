@@ -3,21 +3,19 @@ import { useEffect, useState } from 'react';
 import type { RecentRequestRow } from '../types';
 import { formatBytes, formatTimeAgo } from '../utils/format';
 
-function TimeAgo({ timestamp }: { timestamp: string }) {
-    const [, setTick] = useState(0);
-    useEffect(() => {
-        const timer = setInterval(() => setTick((t) => t + 1), 1000);
-        return () => clearInterval(timer);
-    }, []);
-    return <>{formatTimeAgo(timestamp)}</>;
-}
-
 interface LiveRequestStreamProps {
     requests: RecentRequestRow[];
     height?: number;
 }
 
 export function LiveRequestStream({ requests, height = 320 }: LiveRequestStreamProps) {
+    const [nowMs, setNowMs] = useState(() => Date.now());
+    useEffect(() => {
+        if (requests.length === 0) return undefined;
+        const timer = setInterval(() => setNowMs(Date.now()), 1000);
+        return () => clearInterval(timer);
+    }, [requests.length]);
+
     return (
         <div
             className="flex min-w-0 flex-col overflow-hidden rounded-[14px] border border-border-subtle bg-surface"
@@ -99,7 +97,7 @@ export function LiveRequestStream({ requests, height = 320 }: LiveRequestStreamP
                                             <span className="text-success">{formatBytes(r.bytesOut)}↓</span>
                                         </td>
                                         <td className="whitespace-nowrap py-2 pl-2 pr-4 text-right align-middle font-mono text-[11px] text-text-muted">
-                                            <TimeAgo timestamp={r.createdAt} />
+                                            {formatTimeAgo(r.createdAt, nowMs)}
                                         </td>
                                     </tr>
                                 );

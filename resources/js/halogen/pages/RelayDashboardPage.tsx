@@ -1,6 +1,6 @@
 import type { CustomPageProps } from '@halogenhq/core';
 import { AlertTriangle, Pause, Play, RefreshCw } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { LiveRequestStream } from '../components/LiveRequestStream';
 import { OverviewCards } from '../components/OverviewCards';
 import { RelayTopologyCard } from '../components/RelayTopologyCard';
@@ -44,34 +44,47 @@ export default function RelayDashboardPage({ props }: CustomPageProps<DashboardP
     const [rotating, setRotating] = useState(false);
     const [notice, setNotice] = useState<{ ok: boolean; text: string } | null>(null);
 
+    const abortRef = useRef<AbortController | null>(null);
+
     const fetchStats = useCallback(async (selectedPeriod: UsagePeriod, initial = false) => {
+        abortRef.current?.abort();
+        const controller = new AbortController();
+        abortRef.current = controller;
         if (initial) setLoading(true);
         try {
             const res = await fetch(`/admin/api/usage-stats?period=${encodeURIComponent(selectedPeriod)}`, {
                 credentials: 'same-origin',
                 cache: 'no-store',
                 headers: { Accept: 'application/json' },
+                signal: controller.signal,
             });
             if (!res.ok) {
                 throw new Error(`HTTP ${res.status}`);
             }
             const data = (await res.json()) as UsageStatsPayload;
-            setStats(data);
-            setError(null);
+            if (abortRef.current === controller) {
+                setStats(data);
+                setError(null);
+            }
         } catch (err) {
+            if (err instanceof DOMException && err.name === 'AbortError') return;
             setError(err instanceof Error ? err.message : 'Failed to load usage stats');
         } finally {
-            setLoading(false);
+            if (abortRef.current === controller) {
+                setLoading(false);
+            }
         }
     }, []);
 
     useEffect(() => {
         void fetchStats(period, stats === null);
+        return () => abortRef.current?.abort();
     }, [period, fetchStats]);
 
     useEffect(() => {
         if (!live) return undefined;
         const timer = setInterval(() => {
+            if (typeof document !== 'undefined' && document.hidden) return;
             void fetchStats(period, false);
         }, 5000);
         return () => clearInterval(timer);
