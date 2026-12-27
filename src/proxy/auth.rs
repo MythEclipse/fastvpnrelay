@@ -11,7 +11,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
-use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -74,7 +73,7 @@ pub fn hash_token(token: &str) -> String {
 /// Generate a high-entropy relay token (256 bits of CSPRNG output, base64url).
 pub fn generate_token() -> String {
     let mut bytes = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    rand::fill(&mut bytes);
     format!("fvr_{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
 }
 
