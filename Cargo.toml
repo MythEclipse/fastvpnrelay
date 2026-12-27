@@ -14,34 +14,34 @@ name = "fastvpnrelay"
 path = "src/main.rs"
 
 [dependencies]
-aes = "0.8"
-aes-gcm = "0.10"
+aes = "0.9"
+aes-gcm = "0.11"
 anyhow = "1.0"
-base64 = "0.22"
+base64 = "0.23"
 boringtun = "0.7"
-cbc = "0.1"
-chacha20poly1305 = "0.10"
+cbc = "0.2"
+chacha20poly1305 = "0.11"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 clap = { version = "4.6", features = ["derive"] }
-ctr = "0.9"
+ctr = "0.10"
 halogen = "0.7"
 halogen-react = "0.7"
 hex = "0.4"
-hmac = "0.12"
+hmac = "0.13"
 httparse = "1.10"
 hyper = { version = "1.13", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "server"] }
 laravel-rust = { version = "0.5", features = ["database-sqlite"] }
-md-5 = "0.10"
-mimalloc = "0.1"
-rand = "0.8"
+md-5 = "0.11"
+mimalloc = "3.7"
+rand = "0.10"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2.2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-sha1 = "0.10"
-sha2 = "0.10"
-smoltcp = { version = "0.12", default-features = false, features = [
+sha1 = "0.11"
+sha2 = "0.11"
+smoltcp = { version = "0.14", default-features = false, features = [
     "std",
     "medium-ip",
     "proto-ipv4",
@@ -55,7 +55,7 @@ thiserror = "2"
 tower = "0.5"
 tokio = { version = "1", features = ["full"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
-toml = "0.8"
+toml = "1.2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
