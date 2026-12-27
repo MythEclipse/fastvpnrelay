@@ -7,16 +7,13 @@ export function useSyncExternalStoreWithSelector<Snapshot, Selection>(
     getSnapshot: () => Snapshot,
     getServerSnapshot: undefined | null | (() => Snapshot),
     selector: (snapshot: Snapshot) => Selection,
-    isEqual?: (a: Selection, b: Selection) => boolean,
+    _isEqual?: (a: Selection, b: Selection) => boolean,
 ): Selection {
-    const eq = isEqual ?? Object.is;
-    const selection = useSyncExternalStore(
+    return useSyncExternalStore(
         subscribe,
         () => selector(getSnapshot()),
         getServerSnapshot ? () => selector(getServerSnapshot()) : undefined,
     );
-    void eq;
-    return selection;
 }
 
 export default {

@@ -30,18 +30,18 @@
         "recharts": "^3.11.3",
         "tailwindcss": "^4.3.3",
         "typescript": "^7.1.2",
-        "vite": "npm:@voidzero-dev/vite-plus-core@8.3.8001"
+        "vite": "npm:@voidzero-dev/vite-plus-core@8.4.4001"
     },
     "devDependencies": {
         "@tailwindcss/cli": "^4.3.5",
-        "@types/node": "^22.13.5",
-        "concurrently": "^10.0.6",
-        "laravel-vite-plugin": "^3.2.0",
-        "nodemon": "3.1.11",
-        "vite-plus": "1.8.0"
+        "@types/node": "^26.6.12",
+        "concurrently": "^10.1.0",
+        "laravel-vite-plugin": "^3.2.2",
+        "nodemon": "3.1.14",
+        "vite-plus": "1.11.1"
     },
     "overrides": {
-        "vite": "npm:@voidzero-dev/vite-plus-core@8.3.8001"
+        "vite": "npm:@voidzero-dev/vite-plus-core@8.4.4001"
     },
     "engines": {
         "node": "^22.18.0 || ^24.11.0 || >=26.0.0"
