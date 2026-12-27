@@ -53,6 +53,9 @@ pub struct Config {
     pub vpn_credentials: Option<(String, String)>,
     pub vpn_mtu: Option<usize>,
     pub vpn_connect_timeout_secs: u64,
+    pub vpn_allowed_regions: Vec<String>,
+    pub vpn_blocked_regions: Vec<String>,
+    pub vpn_exclude_virtual: bool,
     pub tls_cert: PathBuf,
     pub tls_key: PathBuf,
     pub tokens_file: PathBuf,
@@ -87,6 +90,9 @@ struct ConfigFile {
     vpn_auth_file: Option<PathBuf>,
     vpn_mtu: Option<usize>,
     vpn_connect_timeout_secs: Option<u64>,
+    vpn_allowed_regions: Option<Vec<String>>,
+    vpn_blocked_regions: Option<Vec<String>>,
+    vpn_exclude_virtual: Option<bool>,
     tls_cert: Option<PathBuf>,
     tls_key: Option<PathBuf>,
     tokens_file: Option<PathBuf>,
@@ -171,6 +177,9 @@ impl Config {
                 file.vpn_connect_timeout_secs,
                 20,
             )?,
+            vpn_allowed_regions: env_region_list("FASTVPNRELAY_VPN_ALLOWED_REGIONS", file.vpn_allowed_regions),
+            vpn_blocked_regions: env_region_list("FASTVPNRELAY_VPN_BLOCKED_REGIONS", file.vpn_blocked_regions),
+            vpn_exclude_virtual: env_bool("FASTVPNRELAY_VPN_EXCLUDE_VIRTUAL", file.vpn_exclude_virtual, false)?,
             tls_cert: env_path("FASTVPNRELAY_TLS_CERT", file.tls_cert.as_deref(), DEFAULT_CERT),
             tls_key: env_path("FASTVPNRELAY_TLS_KEY", file.tls_key.as_deref(), DEFAULT_KEY),
             tokens_file: env_path(
@@ -268,5 +277,23 @@ fn env_bool(env: &str, file: Option<bool>, default: bool) -> Result<bool> {
             _ => anyhow::bail!("invalid {env}={s}"),
         },
         _ => Ok(file.unwrap_or(default)),
+    }
+}
+
+fn normalize_regions(items: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in items {
+        let code = item.trim().to_ascii_uppercase();
+        if !code.is_empty() && !out.contains(&code) {
+            out.push(code);
+        }
+    }
+    out
+}
+
+fn env_region_list(env: &str, file: Option<Vec<String>>) -> Vec<String> {
+    match std::env::var(env) {
+        Ok(s) if !s.trim().is_empty() => normalize_regions(s.split(',').map(str::to_owned)),
+        _ => normalize_regions(file.unwrap_or_default()),
     }
 }
