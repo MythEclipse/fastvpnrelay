@@ -5,12 +5,11 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use aes::Aes128;
 use aes::Aes256;
-use aes::cipher::generic_array::GenericArray;
-use aes::cipher::{BlockDecryptMut, BlockEncryptMut, KeyInit, KeyIvInit, StreamCipher};
-use aes_gcm::aead::AeadInPlace;
+use aes::cipher::{BlockModeDecrypt, BlockModeEncrypt, KeyInit, KeyIvInit, StreamCipher};
+use aes_gcm::aead::AeadInOut;
 use aes_gcm::{Aes128Gcm, Aes256Gcm, Nonce as GcmNonce, Tag as GcmTag};
 use anyhow::{Result, bail};
-use chacha20poly1305::{ChaCha20Poly1305, Nonce as ChaChaNonce, Tag as ChaChaTag};
+use chacha20poly1305::ChaCha20Poly1305;
 use hmac::{Hmac, Mac};
 use md5::Md5;
 use sha1::Sha1;
@@ -38,11 +37,11 @@ fn p_hash_md5(secret: &[u8], seed: &[u8], out_len: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(out_len);
     let mut a = seed.to_vec();
     while out.len() < out_len {
-        let mut mac_a = <HmacMd5 as Mac>::new_from_slice(secret).expect("HMAC key");
+        let mut mac_a = <HmacMd5 as KeyInit>::new_from_slice(secret).expect("HMAC key");
         mac_a.update(&a);
         a = mac_a.finalize().into_bytes().to_vec();
 
-        let mut mac = <HmacMd5 as Mac>::new_from_slice(secret).expect("HMAC key");
+        let mut mac = <HmacMd5 as KeyInit>::new_from_slice(secret).expect("HMAC key");
         mac.update(&a);
         mac.update(seed);
         out.extend_from_slice(&mac.finalize().into_bytes());
@@ -55,11 +54,11 @@ fn p_hash_sha1(secret: &[u8], seed: &[u8], out_len: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(out_len);
     let mut a = seed.to_vec();
     while out.len() < out_len {
-        let mut mac_a = <HmacSha1 as Mac>::new_from_slice(secret).expect("HMAC key");
+        let mut mac_a = <HmacSha1 as KeyInit>::new_from_slice(secret).expect("HMAC key");
         mac_a.update(&a);
         a = mac_a.finalize().into_bytes().to_vec();
 
-        let mut mac = <HmacSha1 as Mac>::new_from_slice(secret).expect("HMAC key");
+        let mut mac = <HmacSha1 as KeyInit>::new_from_slice(secret).expect("HMAC key");
         mac.update(&a);
         mac.update(seed);
         out.extend_from_slice(&mac.finalize().into_bytes());
@@ -113,17 +112,17 @@ pub fn derive_key_expansion(
 pub fn compute_hmac(digest: AuthDigest, key: &[u8], data: &[u8]) -> Vec<u8> {
     match digest {
         AuthDigest::Sha1 => {
-            let mut m = <HmacSha1 as Mac>::new_from_slice(key).expect("HMAC key");
+            let mut m = <HmacSha1 as KeyInit>::new_from_slice(key).expect("HMAC key");
             m.update(data);
             m.finalize().into_bytes().to_vec()
         }
         AuthDigest::Sha256 => {
-            let mut m = <HmacSha256 as Mac>::new_from_slice(key).expect("HMAC key");
+            let mut m = <HmacSha256 as KeyInit>::new_from_slice(key).expect("HMAC key");
             m.update(data);
             m.finalize().into_bytes().to_vec()
         }
         AuthDigest::Sha512 => {
-            let mut m = <HmacSha512 as Mac>::new_from_slice(key).expect("HMAC key");
+            let mut m = <HmacSha512 as KeyInit>::new_from_slice(key).expect("HMAC key");
             m.update(data);
             m.finalize().into_bytes().to_vec()
         }
@@ -212,12 +211,12 @@ impl TlsCryptState {
 
     /// Wrap `[header (9B) || replay_id (8B) || body]` -> `[header (9B) || replay_id (8B) || tag (32B) || ct]`.
     pub fn wrap(&self, header_and_replay: &[u8], body: &[u8]) -> Vec<u8> {
-        let mut mac = <HmacSha256 as Mac>::new_from_slice(&self.enc_hmac).expect("HMAC key");
+        let mut mac = <HmacSha256 as KeyInit>::new_from_slice(&self.enc_hmac).expect("HMAC key");
         mac.update(header_and_replay);
         mac.update(body);
         let tag: [u8; 32] = mac.finalize().into_bytes().into();
 
-        let iv = &tag[..16];
+        let iv: &[u8; 16] = tag[..16].try_into().expect("16-byte IV");
         let mut ct = body.to_vec();
         let mut cipher = Aes256Ctr::new(&self.enc_cipher.into(), iv.into());
         cipher.apply_keystream(&mut ct);
@@ -236,11 +235,11 @@ impl TlsCryptState {
         }
         let tag = &tag_and_ct[..32];
         let mut pt = tag_and_ct[32..].to_vec();
-        let iv = &tag[..16];
+        let iv: &[u8; 16] = tag[..16].try_into().expect("16-byte IV");
         let mut cipher = Aes256Ctr::new(&self.dec_cipher.into(), iv.into());
         cipher.apply_keystream(&mut pt);
 
-        let mut mac = <HmacSha256 as Mac>::new_from_slice(&self.dec_hmac).expect("HMAC key");
+        let mut mac = <HmacSha256 as KeyInit>::new_from_slice(&self.dec_hmac).expect("HMAC key");
         mac.update(header_and_replay);
         mac.update(&pt);
         let expected = mac.finalize().into_bytes();
@@ -372,6 +371,7 @@ impl DataChannelCipher {
                 4
             };
             let aad = &aad_buf[..aad_len];
+            let nonce = GcmNonce::from(nonce);
 
             // OpenVPN AEAD wire layout: [header || packet_id (4B) || tag (16B) || ciphertext]
             let start = out.len();
@@ -385,15 +385,15 @@ impl DataChannelCipher {
 
             let tag_bytes: [u8; 16] = match &self.aead {
                 AeadPair::Aes256Gcm { enc, .. } => enc
-                    .encrypt_in_place_detached(GcmNonce::from_slice(&nonce), aad, &mut out[ct_offset..])
+                    .encrypt_inout_detached(&nonce, aad, (&mut out[ct_offset..]).into())
                     .map_err(|_| anyhow::anyhow!("AES-256-GCM encrypt failed"))?
                     .into(),
                 AeadPair::Aes128Gcm { enc, .. } => enc
-                    .encrypt_in_place_detached(GcmNonce::from_slice(&nonce), aad, &mut out[ct_offset..])
+                    .encrypt_inout_detached(&nonce, aad, (&mut out[ct_offset..]).into())
                     .map_err(|_| anyhow::anyhow!("AES-128-GCM encrypt failed"))?
                     .into(),
                 AeadPair::ChaCha20Poly1305 { enc, .. } => enc
-                    .encrypt_in_place_detached(ChaChaNonce::from_slice(&nonce), aad, &mut out[ct_offset..])
+                    .encrypt_inout_detached(&nonce, aad, (&mut out[ct_offset..]).into())
                     .map_err(|_| anyhow::anyhow!("ChaCha20-Poly1305 encrypt failed"))?
                     .into(),
                 AeadPair::None => {
@@ -451,31 +451,18 @@ impl DataChannelCipher {
                 4
             };
             let aad = &aad_buf[..aad_len];
+            let nonce = GcmNonce::from(nonce);
+            let tag = GcmTag::try_from(tag_bytes).expect("16-byte GCM tag");
 
             match &self.aead {
                 AeadPair::Aes256Gcm { dec, .. } => dec
-                    .decrypt_in_place_detached(
-                        GcmNonce::from_slice(&nonce),
-                        aad,
-                        &mut buf,
-                        GcmTag::from_slice(tag_bytes),
-                    )
+                    .decrypt_inout_detached(&nonce, aad, buf.as_mut_slice().into(), &tag)
                     .map_err(|_| anyhow::anyhow!("AES-256-GCM decrypt failed"))?,
                 AeadPair::Aes128Gcm { dec, .. } => dec
-                    .decrypt_in_place_detached(
-                        GcmNonce::from_slice(&nonce),
-                        aad,
-                        &mut buf,
-                        GcmTag::from_slice(tag_bytes),
-                    )
+                    .decrypt_inout_detached(&nonce, aad, buf.as_mut_slice().into(), &tag)
                     .map_err(|_| anyhow::anyhow!("AES-128-GCM decrypt failed"))?,
                 AeadPair::ChaCha20Poly1305 { dec, .. } => dec
-                    .decrypt_in_place_detached(
-                        ChaChaNonce::from_slice(&nonce),
-                        aad,
-                        &mut buf,
-                        ChaChaTag::from_slice(tag_bytes),
-                    )
+                    .decrypt_inout_detached(&nonce, aad, buf.as_mut_slice().into(), &tag)
                     .map_err(|_| anyhow::anyhow!("ChaCha20-Poly1305 decrypt failed"))?,
                 AeadPair::None => unreachable!(),
             }
@@ -528,14 +515,14 @@ fn cbc_encrypt(kind: CipherKind, key: &[u8; 32], iv: &[u8; 16], plain: &[u8]) ->
         CipherKind::Aes256Cbc => {
             let mut enc = Aes256CbcEnc::new(key.into(), iv.into());
             for chunk in out.as_chunks_mut::<16>().0 {
-                enc.encrypt_block_mut(GenericArray::from_mut_slice(chunk));
+                enc.encrypt_block(chunk.into());
             }
         }
         CipherKind::Aes128Cbc => {
             let k: &[u8; 16] = key[..16].try_into().unwrap();
             let mut enc = Aes128CbcEnc::new(k.into(), iv.into());
             for chunk in out.as_chunks_mut::<16>().0 {
-                enc.encrypt_block_mut(GenericArray::from_mut_slice(chunk));
+                enc.encrypt_block(chunk.into());
             }
         }
         _ => bail!("not a CBC cipher"),
@@ -552,14 +539,14 @@ fn cbc_decrypt(kind: CipherKind, key: &[u8; 32], iv: &[u8; 16], ct: &[u8]) -> Re
         CipherKind::Aes256Cbc => {
             let mut dec = Aes256CbcDec::new(key.into(), iv.into());
             for chunk in out.as_chunks_mut::<16>().0 {
-                dec.decrypt_block_mut(GenericArray::from_mut_slice(chunk));
+                dec.decrypt_block(chunk.into());
             }
         }
         CipherKind::Aes128Cbc => {
             let k: &[u8; 16] = key[..16].try_into().unwrap();
             let mut dec = Aes128CbcDec::new(k.into(), iv.into());
             for chunk in out.as_chunks_mut::<16>().0 {
-                dec.decrypt_block_mut(GenericArray::from_mut_slice(chunk));
+                dec.decrypt_block(chunk.into());
             }
         }
         _ => bail!("not a CBC cipher"),
