@@ -24,48 +24,48 @@
 # a lane that is only ever used for version bumps should not drown the queue.
 version: 2
 updates:
-  - package-ecosystem: "npm"
-    directory: "/"
-    schedule:
-      interval: "weekly"
-      day: "monday"
-      time: "06:00"
-      timezone: "Asia/Jakarta"
-    labels: ["dependencies"]
-    # Security updates ignore this limit, so a CVE is never queued behind a
-    # backlog of routine bumps.
-    open-pull-requests-limit: 5
-    groups:
-      production:
-        dependency-type: "production"
-      development:
-        dependency-type: "development"
+    - package-ecosystem: 'npm'
+      directory: '/'
+      schedule:
+          interval: 'weekly'
+          day: 'monday'
+          time: '06:00'
+          timezone: 'Asia/Jakarta'
+      labels: ['dependencies']
+      # Security updates ignore this limit, so a CVE is never queued behind a
+      # backlog of routine bumps.
+      open-pull-requests-limit: 5
+      groups:
+          production:
+              dependency-type: 'production'
+          development:
+              dependency-type: 'development'
 
-  # Rust services. `zip` and `glib` advisories on scraper and zeavis-edu were
-  # open for the same reason as the composer one.
-  - package-ecosystem: "cargo"
-    directory: "/"
-    schedule:
-      interval: "weekly"
-      day: "monday"
-      time: "06:00"
-      timezone: "Asia/Jakarta"
-    labels: ["dependencies"]
-    open-pull-requests-limit: 3
-    groups:
-      production:
-        dependency-type: "production"
-      development:
-        dependency-type: "development"
+    # Rust services. `zip` and `glib` advisories on scraper and zeavis-edu were
+    # open for the same reason as the composer one.
+    - package-ecosystem: 'cargo'
+      directory: '/'
+      schedule:
+          interval: 'weekly'
+          day: 'monday'
+          time: '06:00'
+          timezone: 'Asia/Jakarta'
+      labels: ['dependencies']
+      open-pull-requests-limit: 3
+      groups:
+          production:
+              dependency-type: 'production'
+          development:
+              dependency-type: 'development'
 
-  - package-ecosystem: "github-actions"
-    directory: "/"
-    schedule:
-      interval: "weekly"
-      day: "monday"
-      time: "06:00"
-      timezone: "Asia/Jakarta"
-    labels: ["dependencies"]
-    groups:
-      actions:
-        dependency-type: "production"
+    - package-ecosystem: 'github-actions'
+      directory: '/'
+      schedule:
+          interval: 'weekly'
+          day: 'monday'
+          time: '06:00'
+          timezone: 'Asia/Jakarta'
+      labels: ['dependencies']
+      groups:
+          actions:
+              dependency-type: 'production'
