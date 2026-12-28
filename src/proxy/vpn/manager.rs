@@ -1,7 +1,7 @@
 //! Native Rust VPN lifecycle manager: profile discovery, round-robin rotation,
 //! cooldown gating, in-flight deduplication, and health/exit-IP tracking.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -105,6 +105,10 @@ pub struct VpnManager {
     rotation_state: Arc<Mutex<RotationState>>,
     proxy_failures: AtomicU64,
     cooldown: Duration,
+    /// Per-region tunnel pool, lazily built on first use of each region.
+    /// Dialing through one of these tunnels never touches the globally active
+    /// tunnel (`active`), so a region selection applies per-request only.
+    region_tunnels: RwLock<HashMap<String, ActiveTunnel>>,
 }
 
 impl VpnManager {
@@ -126,6 +130,7 @@ impl VpnManager {
             })),
             proxy_failures: AtomicU64::new(0),
             cooldown,
+            region_tunnels: RwLock::new(HashMap::new()),
         })
     }
 
@@ -368,6 +373,96 @@ impl EgressDialer for VpnManager {
         })
     }
 
+    fn dial_region(
+        &self,
+        region: &str,
+        target: SocketAddr,
+    ) -> Pin<Box<dyn Future<Output = Result<VpnStream>> + Send + '_>> {
+        let region = match normalize_region(Some(region)) {
+            Some(code) => code,
+            None => {
+                return Box::pin(async { Err(anyhow::anyhow!("region is required")) });
+            }
+        };
+        let cfg = Arc::clone(&self.cfg);
+        let allowed = cfg.vpn_allowed_regions.clone();
+        let blocked = cfg.vpn_blocked_regions.clone();
+        let exclude_virtual = cfg.vpn_exclude_virtual;
+        let profiles_dir = cfg.vpn_profiles_dir.clone();
+        let protocol = cfg.vpn_protocol;
+        let mgr = self;
+        Box::pin(async move {
+            let timeout = Duration::from_secs(cfg.tunnel_connect_timeout_secs.max(1));
+
+            // Validation and profile selection are pure: nothing global is
+            // touched here (no `active` or rotation state).
+            //
+            // Region policy is enforced directly rather than relying on
+            // `filter_profiles`, whose zero-match fallback to all profiles is
+            // fine for global rotation but would let an explicitly requested
+            // region bypass an allow/block list.
+            if !allowed.is_empty() && !allowed.iter().any(|a| a.eq_ignore_ascii_case(&region)) {
+                bail!("no VPN profiles available for region {region}");
+            }
+            if blocked.iter().any(|b| b.eq_ignore_ascii_case(&region)) {
+                bail!("no VPN profiles available for region {region}");
+            }
+            let all = discover_profiles(&profiles_dir, protocol);
+            let profiles = match profiles_for_region(&all, Some(&region)) {
+                Ok(p) => p,
+                Err(err) => return Err(err),
+            };
+            if exclude_virtual && profiles.iter().all(|p| is_virtual_profile(p)) {
+                bail!("no VPN profiles available for region {region}");
+            }
+            let profile = profiles.first().cloned().unwrap();
+
+            // Reuse an existing live tunnel for this region, connecting lazily
+            // on first use. Never wait on or mutate the global active tunnel.
+            let existing = {
+                let guard = mgr.region_tunnels.read().await;
+                guard.get(&region).filter(|t| t.is_alive()).map(|t| t.netstack.clone())
+            };
+            if let Some(netstack) = existing {
+                return Ok(Box::new(netstack.connect(target, timeout).await?) as VpnStream);
+            }
+
+            let tunnel = match mgr.connect_profile(&profile).await {
+                Ok(t) => t,
+                Err(err) => return Err(err),
+            };
+            let mut guard = mgr.region_tunnels.write().await;
+            let netstack = match guard.entry(region) {
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    if entry.get().is_alive() {
+                        // A concurrent dial for the same region won the race:
+                        // keep its tunnel and shut down our duplicate.
+                        let ns = entry.get().netstack.clone();
+                        drop(guard);
+                        tunnel.shutdown();
+                        return Ok(Box::new(ns.connect(target, timeout).await?) as VpnStream);
+                    }
+                    entry.insert(tunnel);
+                    entry.get().netstack.clone()
+                }
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let ns = tunnel.netstack.clone();
+                    entry.insert(tunnel);
+                    ns
+                }
+            };
+            drop(guard);
+
+            match netstack.connect(target, timeout).await {
+                Ok(stream) => Ok(Box::new(stream) as VpnStream),
+                Err(err) => {
+                    mgr.proxy_failures.fetch_add(1, Ordering::Relaxed);
+                    Err(err)
+                }
+            }
+        })
+    }
+
     fn status(&self) -> Pin<Box<dyn Future<Output = Value> + Send + '_>> {
         Box::pin(async move {
             let active = self.active.read().await;
@@ -442,8 +537,6 @@ pub fn discover_profiles(dir: &Path, protocol: VpnProtocol) -> Vec<PathBuf> {
     paths
 }
 
-/// Extract a 2-letter uppercase country/region code from a VPN profile filename
-/// (e.g. `NCVPN-AE-Dubai-TCP.ovpn` -> `Some("AE")`, `SG-Singapore.conf` -> `Some("SG")`).
 pub fn profile_region(path: &Path) -> Option<String> {
     let stem = path.file_stem()?.to_str()?;
     let trimmed = stem
@@ -456,6 +549,37 @@ pub fn profile_region(path: &Path) -> Option<String> {
     } else {
         None
     }
+}
+
+fn normalize_region(region: Option<&str>) -> Option<String> {
+    region
+        .map(str::trim)
+        .filter(|code| !code.is_empty())
+        .map(str::to_ascii_uppercase)
+}
+
+/// Whether a profile filename marks a virtual location (e.g. "Virtual").
+fn is_virtual_profile(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .contains("virtual")
+}
+
+fn profiles_for_region(profiles: &[PathBuf], region: Option<&str>) -> anyhow::Result<Vec<PathBuf>> {
+    let Some(region) = region else {
+        return Ok(profiles.to_vec());
+    };
+    let selected: Vec<_> = profiles
+        .iter()
+        .filter(|path| profile_region(path).as_deref() == Some(region))
+        .cloned()
+        .collect();
+    if selected.is_empty() {
+        bail!("no VPN profiles available for region {region}");
+    }
+    Ok(selected)
 }
 
 /// Filter VPN profiles by allowed regions, blocked regions, and virtual-location flag.
@@ -517,6 +641,21 @@ pub fn filter_profiles(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proxy::vpn::netstack::UserspaceNetStack;
+    use std::net::IpAddr;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn profiles_for_region_has_no_fallback_and_none_selects_all() {
+        let profiles = vec![PathBuf::from("AE-Dubai.ovpn"), PathBuf::from("SG-Singapore.ovpn")];
+        assert_eq!(
+            profiles_for_region(&profiles, Some("SG")).unwrap(),
+            vec![PathBuf::from("SG-Singapore.ovpn")]
+        );
+        assert!(profiles_for_region(&profiles, Some("ZZ")).is_err());
+        assert_eq!(profiles_for_region(&profiles, None).unwrap(), profiles);
+        assert_eq!(normalize_region(Some("  ")), None);
+    }
 
     #[test]
     fn parses_profile_region_codes() {
@@ -562,5 +701,203 @@ mod tests {
         // Empty match falls back to all profiles so VPN cannot strand itself.
         let fallback = filter_profiles(all.clone(), &["ZZ".into()], &[], false);
         assert_eq!(fallback, all);
+    }
+
+    fn unit_cfg(profiles_dir: PathBuf) -> Config {
+        Config {
+            public_listen: "0.0.0.0:0".parse().unwrap(),
+            local_listen: "127.0.0.1:0".parse().unwrap(),
+            admin_listen: "127.0.0.1:0".parse().unwrap(),
+            vpn_protocol: VpnProtocol::WireGuard,
+            vpn_profiles_dir: profiles_dir,
+            vpn_profile: None,
+            vpn_auth_file: None,
+            vpn_credentials: None,
+            vpn_mtu: None,
+            vpn_connect_timeout_secs: 5,
+            vpn_allowed_regions: Vec::new(),
+            vpn_blocked_regions: Vec::new(),
+            vpn_exclude_virtual: false,
+            tls_cert: PathBuf::from("/nonexistent.crt"),
+            tls_key: PathBuf::from("/nonexistent.key"),
+            tokens_file: PathBuf::from("/nonexistent-tokens.json"),
+            admin_token_file: PathBuf::from("/nonexistent-admin"),
+            default_rpm: 60,
+            default_max_concurrent: 16,
+            max_header_bytes: 65_536,
+            connect_timeout_secs: 10,
+            tunnel_connect_timeout_secs: 1,
+            idle_timeout_secs: 300,
+            auto_rotate: false,
+            rotate_cooldown_secs: 20,
+            allowed_ports: None,
+            blocked_ports: vec![],
+            allow_private_targets: true,
+            public_no_auth: false,
+            public_bandwidth_bytes_per_sec: 1_048_576,
+            max_concurrent_connections: 128,
+        }
+    }
+
+    fn unit_region_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "fvr-unit-{}-{}-{}",
+            std::process::id(),
+            tag,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    async fn dial_region_err(mgr: &VpnManager, region: &str, target: SocketAddr) -> anyhow::Error {
+        match mgr.dial_region(region, target).await {
+            Ok(_) => panic!("expected dial_region to succeed"),
+            Err(err) => err,
+        }
+    }
+
+    #[tokio::test]
+    async fn dial_region_rejects_invalid_region_without_global_side_effects() {
+        let mgr = VpnManager::new(Arc::new(unit_cfg(unit_region_dir("invalid"))));
+        let target: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        for region in ["", "  ", "US1", "1A", "a", "us "] {
+            let err = dial_region_err(&mgr, region, target).await;
+            assert!(!err.to_string().is_empty(), "region {region:?} must produce an error");
+        }
+        assert!(
+            mgr.active.read().await.is_none(),
+            "global active tunnel must stay empty"
+        );
+        assert!(
+            mgr.region_tunnels.read().await.is_empty(),
+            "region pool must stay empty"
+        );
+    }
+
+    #[tokio::test]
+    async fn dial_region_rejects_not_allowed_region() {
+        let dir = unit_region_dir("allowed");
+        let mut cfg = unit_cfg(dir.clone());
+        cfg.vpn_allowed_regions = vec!["SG".into()];
+        std::fs::write(dir.join("NCVPN-SG-Singapore.conf"), "").unwrap();
+        let mgr = VpnManager::new(Arc::new(cfg));
+        let target: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let err = dial_region_err(&mgr, "AE", target).await;
+        assert!(
+            err.to_string().contains("no VPN profiles available for region AE"),
+            "unexpected error: {err}"
+        );
+        assert!(mgr.active.read().await.is_none());
+        assert!(mgr.region_tunnels.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn dial_region_rejects_blocked_region() {
+        let dir = unit_region_dir("blocked");
+        let mut cfg = unit_cfg(dir.clone());
+        cfg.vpn_blocked_regions = vec!["SG".into()];
+        // Two profiles: with only SG present the region filter would fall back
+        // to all profiles (so a VPN cannot strand itself), masking the block.
+        std::fs::write(dir.join("NCVPN-SG-Singapore.conf"), "").unwrap();
+        std::fs::write(dir.join("NCVPN-AE-Dubai.conf"), "").unwrap();
+        let mgr = VpnManager::new(Arc::new(cfg));
+        let target: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let err = dial_region_err(&mgr, "SG", target).await;
+        assert!(
+            err.to_string().contains("no VPN profiles available for region SG"),
+            "unexpected error: {err}"
+        );
+        assert!(mgr.active.read().await.is_none());
+        assert!(mgr.region_tunnels.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn dial_region_enforces_allowed_list_without_filter_fallback() {
+        // Only a disallowed region is on disk: `filter_profiles` would fall
+        // back to all profiles, but `dial_region` must reject the request.
+        let dir = unit_region_dir("allowed-fallback");
+        let mut cfg = unit_cfg(dir.clone());
+        cfg.vpn_allowed_regions = vec!["SG".into()];
+        std::fs::write(dir.join("NCVPN-AE-Dubai.conf"), "").unwrap();
+        let mgr = VpnManager::new(Arc::new(cfg));
+        let target: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let err = dial_region_err(&mgr, "AE", target).await;
+        assert!(
+            err.to_string().contains("no VPN profiles available for region AE"),
+            "unexpected error: {err}"
+        );
+        assert!(mgr.active.read().await.is_none());
+        assert!(mgr.region_tunnels.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn dial_region_unknown_region_has_no_profiles() {
+        let mgr = VpnManager::new(Arc::new(unit_cfg(unit_region_dir("unknown"))));
+        let target: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let err = dial_region_err(&mgr, "XX", target).await;
+        assert!(
+            err.to_string().contains("no VPN profiles available for region XX"),
+            "unexpected error: {err}"
+        );
+        assert!(mgr.active.read().await.is_none());
+        assert!(mgr.region_tunnels.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn dial_region_attempts_connect_for_known_region_without_global_side_effects() {
+        let dir = unit_region_dir("connect");
+        // Malformed profile: discovery succeeds, tunnel handshake fails fast at
+        // profile parse time — no real WireGuard setup is involved.
+        std::fs::write(dir.join("NCVPN-SG-Singapore.conf"), "not a wireguard config\n").unwrap();
+        let mgr = VpnManager::new(Arc::new(unit_cfg(dir)));
+        let target: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let err = dial_region_err(&mgr, "SG", target).await;
+        assert!(
+            err.to_string().contains("WireGuard profile missing")
+                || err.to_string().contains("missing [Interface] PrivateKey"),
+            "expected profile-parse error, got {err}"
+        );
+        assert!(mgr.active.read().await.is_none());
+        assert!(
+            mgr.region_tunnels.read().await.is_empty(),
+            "failed connect must not cache a tunnel"
+        );
+    }
+
+    #[tokio::test]
+    async fn dial_region_reuses_seeded_region_tunnel() {
+        let dir = unit_region_dir("cached");
+        std::fs::write(dir.join("NCVPN-SG-Singapore.conf"), "not a wireguard config\n").unwrap();
+        let mgr = VpnManager::new(Arc::new(unit_cfg(dir.clone())));
+        // Seed the region pool with a tunnel whose netstack can never complete
+        // a connect (no peer on the channel device).
+        let (tun_tx, _tx2) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
+        let (_rx2, tun_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
+        let handle = UserspaceNetStack::spawn(IpAddr::V4("10.0.0.1".parse().unwrap()), 24, 1420, tun_rx, tun_tx);
+        let tunnel = ActiveTunnel {
+            protocol: "wireguard",
+            profile: "NCVPN-SG-Singapore.conf".into(),
+            local_ip: IpAddr::V4("10.0.0.1".parse().unwrap()),
+            netstack: handle,
+            alive: Arc::new(AtomicBool::new(true)),
+            shutdown_tx: watch::channel(true).0,
+        };
+        mgr.region_tunnels.write().await.insert("SG".into(), tunnel);
+
+        let target: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let err = dial_region_err(&mgr, "SG", target).await;
+        assert!(
+            err.to_string().contains("timeout"),
+            "expected netstack connect timeout for seeded tunnel, got {err}"
+        );
+        assert!(mgr.active.read().await.is_none(), "global active untouched");
+        let pool = mgr.region_tunnels.read().await;
+        assert_eq!(pool.len(), 1, "region pool unchanged (no duplicate tunnel)");
+        assert!(pool.contains_key("SG"));
     }
 }

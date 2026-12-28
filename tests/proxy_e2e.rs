@@ -87,6 +87,14 @@ impl EgressDialer for LoopbackTestDialer {
         Box::pin(async { Ok(false) })
     }
 
+    fn dial_region(
+        &self,
+        _region: &str,
+        target: SocketAddr,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<VpnStream>> + Send + '_>> {
+        self.dial(target)
+    }
+
     fn status(&self) -> Pin<Box<dyn Future<Output = serde_json::Value> + Send + '_>> {
         Box::pin(async { json!({ "healthy": true, "protocol": "test" }) })
     }
@@ -451,6 +459,14 @@ impl EgressDialer for FailingTestDialer {
         _bypass_cooldown: bool,
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<bool>> + Send + '_>> {
         Box::pin(async { Ok(false) })
+    }
+
+    fn dial_region(
+        &self,
+        _region: &str,
+        _target: SocketAddr,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<VpnStream>> + Send + '_>> {
+        Box::pin(async { Err(anyhow::anyhow!("VPN tunnel is not connected")) })
     }
 
     fn status(&self) -> Pin<Box<dyn Future<Output = serde_json::Value> + Send + '_>> {

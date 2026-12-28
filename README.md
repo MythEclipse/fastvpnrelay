@@ -39,7 +39,8 @@ and the proxy (`serve`).
 client ──(TLS, optional token)──▶ fastvpnrelay :18443
                                      │  ├── /                → 302 /admin
                                      │  ├── /admin/overview  → 9Router-style Halogen Dashboard
-                                     │  ├── /api/vpn, /rotate → VPN Status & Rotation API
+                                     │  ├── /api/vpn, /api/rotate → VPN Status & Rotation API
+                                     │  ├── /api/region      → Per-request region egress API
                                      │  │
                                      │  └── Dial <validated public IP>:<port>
                                      │      (wait_if_rotating + retry)
@@ -181,7 +182,7 @@ requests with a valid relay token bypass the public rate limit (still
 respecting `rotate_cooldown_secs`).
 
 ```bash
-# Check current VPN exit profile and IP (no key required)
+# Public (no key required when public_no_auth = true)
 curl -s https://relay.asepharyana.my.id/api/vpn
 
 # Trigger VPN exit rotation (respects rotate_cooldown_secs)
@@ -189,12 +190,91 @@ curl -s -X POST https://relay.asepharyana.my.id/api/rotate \
   -H "Content-Type: application/json" \
   -d '{"reason":"rate_limit_429"}'
 
-# Optional: pass a valid relay token (invalid/revoked tokens still return 401)
+# Authenticated (valid relay token; invalid/revoked tokens still return 401)
+curl -s https://relay.asepharyana.my.id/api/vpn \
+  -H "Authorization: Bearer $RELAY_TOKEN"
+
 curl -s -X POST https://relay.asepharyana.my.id/api/rotate \
   -H "Authorization: Bearer $RELAY_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"reason":"rate_limit_429"}'
 ```
+
+### Per-request region egress (`POST /api/region`)
+
+`POST /api/region` sends **one** HTTP request through a tunnel dedicated to a
+chosen region and returns the origin response. It is strictly per-request: the
+globally active VPN tunnel, rotation state, and `POST /api/rotate` are **never**
+changed. Region tunnels are created lazily on first use and reused per region
+for the life of the process; they live in a separate pool from the global
+tunnel.
+
+This is not the same as `POST /api/rotate`: rotate changes the global exit for
+every client, while `/api/region` only affects the single request that names
+the region.
+
+Auth and rate limiting mirror `POST /api/rotate`, with one difference: the
+public region limit is its own per-IP window of **12 req / min**, independent of
+rotate's global cooldown — calling `/api/region` never blocks `POST /api/rotate`,
+and a rotate cooldown never blocks `/api/region`. Public callers (when
+`public_no_auth = true`) use that window; a valid relay token bypasses the
+public limiter. The same `blocked_ports`,
+`allow_private_targets`, region allow/block lists, and `vpn_exclude_virtual`
+policy apply. With `public_no_auth = false`, callers without a valid relay token
+get `401`.
+
+```bash
+# Public (no key required when public_no_auth = true, 12 req/min per IP)
+curl -s -X POST https://relay.asepharyana.my.id/api/region \
+  -H "Content-Type: application/json" \
+  -d '{"region":"SG","target":"example.com","port":443,"method":"GET","path":"/"}'
+
+# Authenticated (bypasses the public limiter)
+curl -s -X POST https://relay.asepharyana.my.id/api/region \
+  -H "Authorization: Bearer $RELAY_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"region":"SG","target":"example.com","port":443,"method":"GET","path":"/"}'
+```
+
+Request body:
+
+| Field | Required | Default | Notes |
+| --- | --- | --- | --- |
+| `region` | yes | — | Two-letter region code matching a profile filename (e.g. `SG`). Must pass `vpn_allowed_regions` / `vpn_blocked_regions`. |
+| `target` | yes | — | Hostname or IP of the origin. Resolved and policy-checked like the proxy relay. |
+| `port` | no | `443` | Must pass the port policy. |
+| `method` | no | `GET` | Uppercased; no spaces or control characters. |
+| `path` | no | `/` | Must start with `/`. |
+
+Success (`200`) returns the origin status and body along with the request
+echo:
+
+```json
+{
+  "ok": true,
+  "region": "SG",
+  "target": "example.com",
+  "port": 443,
+  "method": "GET",
+  "path": "/",
+  "status": 200,
+  "body": "<origin response body>"
+}
+```
+
+Errors return `{ "ok": false, "error": "..." }`:
+
+- `400` — malformed JSON, missing/invalid `region` or `target`, bad `method` or `path`.
+- `401` — an `Authorization`/`X-API-Key` token was supplied but is invalid or revoked.
+- `403` — destination blocked by port or SSRF policy.
+- `429` — public rate limit hit (`Retry-After` header set).
+- `502` — no VPN profiles for that region, tunnel dial failed, resolve failed, or origin read failed.
+- `503` — proxy configuration or native VPN engine unavailable.
+- `504` — region tunnel dial or origin read timed out.
+
+If the active dialer cannot provide per-region egress it returns a clear error
+(`per-region egress is not supported by this dialer`) rather than mutating
+global state.
 
 Basic (`Proxy-Authorization: Basic <base64>`) and Bearer
 (`Proxy-Authorization: Bearer <token>`) are both accepted. For plain HTTP

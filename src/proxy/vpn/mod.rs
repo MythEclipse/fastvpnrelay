@@ -12,7 +12,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::watch;
@@ -62,4 +62,16 @@ pub trait EgressDialer: Send + Sync {
     fn cooldown_secs(&self) -> u64;
     fn auto_rotate_enabled(&self) -> bool;
     fn protocol(&self) -> &'static str;
+
+    /// Dial `target` through a tunnel dedicated to `region`. The region applies
+    /// to this call only: implementations must not mutate the globally active
+    /// tunnel or any other shared routing state. Dialers that cannot do per-region
+    /// egress should return an error here rather than flipping global state.
+    fn dial_region(
+        &self,
+        _region: &str,
+        _target: SocketAddr,
+    ) -> Pin<Box<dyn Future<Output = Result<VpnStream>> + Send + '_>> {
+        Box::pin(async { bail!("per-region egress is not supported by this dialer") })
+    }
 }
