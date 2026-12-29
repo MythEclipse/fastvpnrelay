@@ -1,4 +1,4 @@
-import { Check, Copy, RefreshCw, Shield, Terminal } from 'lucide-react';
+import { Check, Copy, Gauge, RefreshCw, Shield, Terminal } from 'lucide-react';
 import { useState } from 'react';
 import type { UsageTotals, WatchdogStatus } from '../types';
 import { formatTimeAgo } from '../utils/format';
@@ -7,7 +7,9 @@ interface VpnRotationPanelProps {
     totals: UsageTotals;
     watchdog: WatchdogStatus | null;
     rotating: boolean;
+    optimizing: boolean;
     onRotate: (reason?: string) => Promise<void>;
+    onOptimize: () => Promise<void>;
 }
 
 const API_ROTATE_CMD = `# Public (no key required when public_no_auth = true; respects cooldown)
@@ -18,13 +20,22 @@ curl -X POST https://relay.asepharyana.my.id/api/rotate \\
 # Optional: with relay API key
 # -H "Authorization: Bearer $RELAY_TOKEN"`;
 
-export function VpnRotationPanel({ totals, watchdog, rotating, onRotate }: VpnRotationPanelProps) {
+export function VpnRotationPanel({
+    totals,
+    watchdog,
+    rotating,
+    optimizing,
+    onRotate,
+    onOptimize,
+}: VpnRotationPanelProps) {
     const [reason, setReason] = useState('');
     const [copied, setCopied] = useState(false);
 
     const exitIp = watchdog?.exit_ip || watchdog?.ip || '—';
     const hostIp = watchdog?.host_ip || '—';
     const profile = watchdog?.profile || '—';
+    const latencyMs = typeof watchdog?.latency_ms === 'number' ? watchdog.latency_ms : null;
+    const regionLatencies = watchdog?.region_latencies ?? [];
     const healthy = watchdog?.healthy;
     const proxyFailures = watchdog?.proxy_failures ?? 0;
     const lastRotateIso =
@@ -82,6 +93,9 @@ export function VpnRotationPanel({ totals, watchdog, rotating, onRotate }: VpnRo
                         <p className="mt-1 truncate font-mono text-xs font-semibold text-text-main" title={profile}>
                             {profile}
                         </p>
+                        <p className="mt-0.5 font-mono text-[10px] text-text-muted">
+                            Ping: {latencyMs !== null ? `${latencyMs} ms` : '—'}
+                        </p>
                     </div>
                     <div className="rounded-lg border border-border-subtle bg-bg-alt p-3">
                         <p className="text-[10px] font-semibold tracking-wider text-text-muted uppercase">
@@ -113,8 +127,17 @@ export function VpnRotationPanel({ totals, watchdog, rotating, onRotate }: VpnRo
                     />
                     <button
                         type="button"
+                        onClick={() => void onOptimize()}
+                        disabled={rotating || optimizing}
+                        className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-border bg-bg-alt px-4 py-2 text-xs font-semibold text-text-main transition-colors hover:border-primary/40 hover:text-primary disabled:opacity-50"
+                    >
+                        <Gauge className={`size-3.5 ${optimizing ? 'animate-pulse' : ''}`} />
+                        {optimizing ? 'Probing...' : 'Optimize Fastest'}
+                    </button>
+                    <button
+                        type="button"
                         onClick={() => void onRotate(reason.trim() || undefined)}
-                        disabled={rotating}
+                        disabled={rotating || optimizing}
                         className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-primary px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-primary-hover disabled:opacity-50"
                     >
                         <RefreshCw className={`size-3.5 ${rotating ? 'animate-spin' : ''}`} />
@@ -122,6 +145,39 @@ export function VpnRotationPanel({ totals, watchdog, rotating, onRotate }: VpnRo
                     </button>
                 </div>
             </div>
+
+            {regionLatencies.length > 0 && (
+                <div className="flex min-w-0 flex-col gap-3 rounded-[14px] border border-border-subtle bg-surface p-4">
+                    <span className="text-xs font-semibold tracking-wider text-text-muted uppercase">
+                        Region Latencies
+                    </span>
+                    <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
+                        {regionLatencies.map((entry) => {
+                            const isActive = entry.profile === profile;
+                            return (
+                                <div
+                                    key={`${entry.region}-${entry.profile}`}
+                                    title={entry.profile}
+                                    className={`rounded-lg border px-2.5 py-2 font-mono text-[11px] ${
+                                        isActive
+                                            ? 'border-primary/40 bg-primary/10 text-primary'
+                                            : 'border-border-subtle bg-bg-alt text-text-main'
+                                    }`}
+                                >
+                                    <div className="flex items-center justify-between gap-1">
+                                        <span className="font-semibold">{entry.region}</span>
+                                        <span className={entry.reachable ? 'text-success' : 'text-danger'}>
+                                            {entry.reachable && entry.latency_ms !== null
+                                                ? `${entry.latency_ms} ms`
+                                                : 'timeout'}
+                                        </span>
+                                    </div>
+                                </div>
+                            );
+                        })}
+                    </div>
+                </div>
+            )}
 
             <div className="flex min-w-0 flex-col gap-2.5 rounded-[14px] border border-border-subtle bg-surface p-4">
                 <div className="flex items-center justify-between gap-2">

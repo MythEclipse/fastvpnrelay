@@ -8,7 +8,7 @@ use std::io::{Read, Write};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use rustls::pki_types::ServerName;
@@ -31,6 +31,93 @@ const MAX_OVPN_PACKET: usize = 4096;
 pub struct OpenVpnTunnel;
 
 impl OpenVpnTunnel {
+    /// Measure the minimum protocol-native RTT across up to the first 3 remotes in `profile`.
+    pub async fn probe_rtt(profile: &OvpnProfile, timeout: Duration) -> Result<Duration> {
+        let mut best: Option<Duration> = None;
+        let mut last_err = None;
+        for remote in profile.remotes.iter().take(3) {
+            match Self::probe_remote_rtt(profile, remote, timeout).await {
+                Ok(rtt) => {
+                    best = Some(match best {
+                        Some(prev) => prev.min(rtt),
+                        None => rtt,
+                    });
+                }
+                Err(err) => last_err = Some(err),
+            }
+        }
+        best.ok_or_else(|| last_err.unwrap_or_else(|| anyhow::anyhow!("no reachable remotes in {}", profile.name)))
+    }
+
+    async fn probe_remote_rtt(
+        profile: &OvpnProfile,
+        remote: &config::OvpnRemote,
+        timeout: Duration,
+    ) -> Result<Duration> {
+        tokio::time::timeout(timeout, async {
+            let addr_str = format!("{}:{}", remote.host, remote.port);
+            let addr = tokio::net::lookup_host(&addr_str)
+                .await
+                .with_context(|| format!("resolving OpenVPN remote {addr_str}"))?
+                .find(|a| a.is_ipv4())
+                .with_context(|| format!("no IPv4 address for {addr_str}"))?;
+
+            match profile.effective_proto(remote) {
+                OvpnProto::Tcp => {
+                    let start = Instant::now();
+                    let stream = TcpStream::connect(addr)
+                        .await
+                        .with_context(|| format!("TCP connecting to OpenVPN {addr}"))?;
+                    let rtt = start.elapsed();
+                    drop(stream);
+                    Ok(rtt)
+                }
+                OvpnProto::Udp => {
+                    let sock = UdpSocket::bind("0.0.0.0:0").await?;
+                    sock.connect(addr).await?;
+                    let tls_auth = profile
+                        .tls_auth_key
+                        .as_ref()
+                        .map(|k| TlsAuthState::new(k, profile.auth, profile.key_direction));
+                    let tls_crypt = profile.tls_crypt_key.as_ref().map(TlsCryptState::new);
+                    let client_sid: [u8; 8] = rand::random();
+                    let mut replay_id: u32 = 1;
+                    let start_ts = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs() as u32;
+                    let reset_pkt = encode_control_packet(
+                        P_CONTROL_HARD_RESET_CLIENT_V2,
+                        0,
+                        &client_sid,
+                        &[],
+                        None,
+                        Some(0),
+                        &[],
+                        tls_auth.as_ref(),
+                        tls_crypt.as_ref(),
+                        &mut replay_id,
+                        start_ts,
+                    );
+                    let mut recv_buf = [0u8; MAX_OVPN_PACKET];
+                    let start = Instant::now();
+                    sock.send(&reset_pkt).await?;
+                    loop {
+                        let n = sock.recv(&mut recv_buf).await?;
+                        if let Ok(decoded) =
+                            decode_control_packet(&recv_buf[..n], tls_auth.as_ref(), tls_crypt.as_ref())
+                            && decoded.opcode == P_CONTROL_HARD_RESET_SERVER_V2
+                        {
+                            return Ok(start.elapsed());
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .with_context(|| format!("OpenVPN probe timeout for {}:{}", remote.host, remote.port))?
+    }
+
     /// Connect to the first reachable remote in `profile`, complete TLS + `key_method=2` + `PUSH_REPLY`,
     /// and spawn the userspace `smoltcp` netstack + encrypted data-channel pump.
     pub async fn connect(

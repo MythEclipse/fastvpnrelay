@@ -72,3 +72,46 @@ async fn api_vpn_status_allows_public_and_valid_keys(app: Application) -> larave
 
     Ok(())
 }
+
+#[laravel::test]
+async fn api_vpn_optimize_allows_valid_keys_and_rejects_bad_keys(app: Application) -> laravel::Result<()> {
+    let token = generate_token();
+    create!(RelayKey {
+        name: "active-optimize",
+        token_hash: hash_token(&token),
+        enabled: true,
+        rpm: 60,
+        max_concurrent: 8,
+    })
+    .await?;
+
+    let revoked_token = generate_token();
+    create!(RelayKey {
+        name: "revoked-optimize",
+        token_hash: hash_token(&revoked_token),
+        enabled: false,
+        rpm: 60,
+        max_concurrent: 8,
+    })
+    .await?;
+
+    let valid = app
+        .post("/api/vpn/optimize")
+        .header("authorization", format!("Bearer {token}"))
+        .await;
+    assert_eq!(valid.status(), 503);
+
+    let bad_auth = app
+        .post("/api/vpn/optimize")
+        .header("authorization", "Bearer fvr_invalid")
+        .await;
+    assert_eq!(bad_auth.status(), 401);
+
+    let revoked = app
+        .post("/api/vpn/optimize")
+        .header("authorization", format!("Bearer {revoked_token}"))
+        .await;
+    assert_eq!(revoked.status(), 401);
+
+    Ok(())
+}

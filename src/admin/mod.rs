@@ -31,5 +31,6 @@ pub fn panel() -> Panel<User> {
         .authenticated_routes(|route| {
             route.get("/api/usage-stats", dashboard_usage::stats);
             route.post("/api/rotate-vpn", dashboard_usage::rotate_vpn);
+            route.post("/api/optimize-vpn", dashboard_usage::optimize_vpn);
         })
 }

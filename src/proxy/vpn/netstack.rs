@@ -249,12 +249,26 @@ impl UserspaceNetStackHandle {
     }
 
     /// Probe the current public exit IP through this tunnel using `api.ipify.org`.
+    /// DNS is resolved over the tunnel itself so host OS DNS never leaks.
     pub async fn probe_exit_ip(&self) -> Result<String> {
-        let ip = tokio::time::timeout(Duration::from_secs(6), tokio::net::lookup_host("api.ipify.org:80"))
-            .await
-            .context("ipify DNS timeout")??
-            .find(|a| a.is_ipv4())
-            .context("no IPv4 address for api.ipify.org")?;
+        let mut ip: Option<SocketAddr> = None;
+        for dns_ip in [
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 53),
+        ] {
+            if let Ok(mut dns_stream) = self.connect(dns_ip, Duration::from_secs(4)).await
+                && let Ok(Ok((addrs, _))) = tokio::time::timeout(
+                    Duration::from_secs(4),
+                    crate::proxy::vpn::dns::resolve_via_stream(&mut dns_stream, "api.ipify.org"),
+                )
+                .await
+                && let Some(v4) = addrs.into_iter().next()
+            {
+                ip = Some(SocketAddr::new(IpAddr::V4(v4), 80));
+                break;
+            }
+        }
+        let ip = ip.context("could not resolve api.ipify.org over VPN tunnel")?;
         let mut stream = self.connect(ip, Duration::from_secs(6)).await?;
         let req = b"GET / HTTP/1.1\r\nHost: api.ipify.org\r\nConnection: close\r\nUser-Agent: fastvpnrelay\r\n\r\n";
         stream.write_all(req).await?;

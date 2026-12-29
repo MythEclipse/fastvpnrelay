@@ -371,6 +371,58 @@ pub async fn rotate_vpn(Authenticated(user): Authenticated<User>, request: Reque
     }
 }
 
+pub async fn optimize_vpn(Authenticated(user): Authenticated<User>, request: Request) -> laravel::Result<Json<Value>> {
+    if !AdminPolicy::view_panel(&user) {
+        return Err(laravel::abort(403));
+    }
+    let reason = request
+        .json::<Value>()
+        .ok()
+        .and_then(|v| {
+            v.get("reason")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .map(str::to_owned)
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "halogen-optimize".to_owned());
+    let Some(vpn) = db_sync::vpn() else {
+        return Ok(Json(json!({
+            "ok": false,
+            "switched": false,
+            "message": "Native VPN engine is not running.",
+        })));
+    };
+    match vpn.optimize_fastest(&reason).await {
+        Ok(switched) => {
+            let watchdog = tokio::time::timeout(Duration::from_secs(4), vpn.status()).await.ok();
+            let profile = watchdog.as_ref().and_then(|w| w.get("profile")).and_then(Value::as_str);
+            let latency_ms = watchdog
+                .as_ref()
+                .and_then(|w| w.get("latency_ms"))
+                .and_then(Value::as_u64);
+            let message = match (switched, profile, latency_ms) {
+                (true, Some(prof), Some(ms)) => format!("Switched to fastest profile {prof} ({ms} ms)."),
+                (true, Some(prof), None) => format!("Switched to fastest profile {prof}."),
+                (false, Some(prof), Some(ms)) => format!("Already on fastest profile {prof} ({ms} ms)."),
+                (false, Some(prof), None) => format!("Kept active profile {prof}."),
+                _ => "Latency optimization completed.".to_owned(),
+            };
+            Ok(Json(json!({
+                "ok": true,
+                "switched": switched,
+                "message": message,
+                "watchdog": watchdog,
+            })))
+        }
+        Err(err) => Ok(Json(json!({
+            "ok": false,
+            "switched": false,
+            "message": format!("Optimization failed: {err}"),
+        }))),
+    }
+}
+
 fn hour_bucket_label(ts: &str) -> String {
     if ts.len() >= 13 {
         format!("{}:00", &ts[11..13])

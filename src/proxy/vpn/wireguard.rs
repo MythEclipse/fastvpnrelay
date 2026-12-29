@@ -6,7 +6,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
@@ -168,6 +168,49 @@ fn parse_cidr(s: &str) -> Result<(IpAddr, u8)> {
 pub struct WireGuardTunnel;
 
 impl WireGuardTunnel {
+    /// Measure the protocol-native Noise handshake RTT to the WireGuard peer endpoint.
+    pub async fn probe_rtt(profile: &WireGuardProfile, timeout: Duration) -> Result<Duration> {
+        tokio::time::timeout(timeout, async {
+            let remote: SocketAddr = tokio::net::lookup_host(&profile.endpoint)
+                .await
+                .with_context(|| format!("resolving WireGuard endpoint {}", profile.endpoint))?
+                .next()
+                .with_context(|| format!("could not resolve WireGuard endpoint {}", profile.endpoint))?;
+            let bind_addr = if remote.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
+            let socket = UdpSocket::bind(bind_addr)
+                .await
+                .context("binding WireGuard probe UDP socket")?;
+            socket
+                .connect(remote)
+                .await
+                .context("connecting WireGuard probe UDP socket")?;
+
+            let private = StaticSecret::from(profile.private_key);
+            let peer_pub = PublicKey::from(profile.peer_public_key);
+            let index: u32 = rand::random();
+            let mut tunn = Tunn::new(private, peer_pub, profile.preshared_key, None, index, None);
+            let mut dst = vec![0u8; MAX_UDP_PACKET];
+            let mut recv_buf = vec![0u8; MAX_UDP_PACKET];
+            let TunnResult::WriteToNetwork(packet) = tunn.format_handshake_initiation(&mut dst, true) else {
+                bail!("failed to format WireGuard handshake initiation");
+            };
+
+            let start = Instant::now();
+            socket.send(packet).await.context("sending WireGuard probe handshake")?;
+            let n = socket
+                .recv(&mut recv_buf)
+                .await
+                .context("receiving WireGuard probe response")?;
+            let rtt = start.elapsed();
+            if let TunnResult::Err(err) = tunn.decapsulate(None, &recv_buf[..n], &mut dst) {
+                bail!("WireGuard probe handshake error: {err:?}");
+            }
+            Ok(rtt)
+        })
+        .await
+        .with_context(|| format!("WireGuard probe timeout for {}", profile.name))?
+    }
+
     /// Resolve the peer endpoint, establish a WireGuard session, and spawn the userspace stack.
     pub async fn connect(
         profile: &WireGuardProfile,

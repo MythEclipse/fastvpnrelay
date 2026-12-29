@@ -5,5 +5,6 @@ pub mod config;
 pub mod db_sync;
 pub mod policy;
 pub mod relay;
+pub mod sanitize;
 pub mod serve;
 pub mod vpn;

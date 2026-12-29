@@ -451,7 +451,13 @@ impl Relay {
                 return Ok(());
             }
         };
-        let ips = match self.cfg.resolve_targets(&target).await {
+        // Wait briefly if a VPN exit rotation is currently in flight so DNS-over-VPN
+        // and outbound tunnels land smoothly on the fresh exit IP.
+        self.vpn.wait_if_rotating().await;
+
+        let ips = match crate::proxy::vpn::dns::resolve_targets_no_leak(self.vpn.as_ref(), &self.cfg, &target, None)
+            .await
+        {
             Ok(ips) => ips,
             Err(PolicyError::BlockedPort) | Err(PolicyError::BlockedAddress) => {
                 Metrics::inc(&self.metrics.denied_policy);
@@ -469,10 +475,6 @@ impl Relay {
                 return Ok(());
             }
         };
-
-        // Wait briefly if a VPN exit rotation is currently in flight so new
-        // tunnels land smoothly on the fresh exit IP instead of failing 502.
-        self.vpn.wait_if_rotating().await;
 
         let max_attempts = 3usize;
         let backoffs_ms = [300u64, 1_000u64];
@@ -714,15 +716,7 @@ fn rewrite_request_head(
     }
     for h in headers {
         let name = h.name;
-        if name.eq_ignore_ascii_case("connection")
-            || name.eq_ignore_ascii_case("proxy-authorization")
-            || name.eq_ignore_ascii_case("proxy-connection")
-            || name.eq_ignore_ascii_case("proxy-authenticate")
-            || name.eq_ignore_ascii_case("keep-alive")
-            || name.eq_ignore_ascii_case("te")
-            || name.eq_ignore_ascii_case("trailer")
-            || hop.iter().any(|token| token.eq_ignore_ascii_case(name))
-        {
+        if crate::proxy::sanitize::should_drop_proxy_request_header(name, &hop) {
             continue;
         }
         let value = std::str::from_utf8(h.value).context("non-UTF8 header value")?;
@@ -906,7 +900,7 @@ mod tests {
     fn origin_form_and_header_rewrite() {
         assert_eq!(origin_form("http://example.com/a/b?q=1"), "/a/b?q=1");
         assert_eq!(origin_form("https://example.com:8443"), "/");
-        let raw = "GET /x HTTP/1.1\r\nHost: example.com\r\nProxy-Authorization: Basic abc\r\nProxy-Connection: keep-alive\r\nConnection: X-Foo\r\nX-Foo: bye\r\nUser-Agent: test\r\n\r\n";
+        let raw = "GET /x HTTP/1.1\r\nHost: example.com\r\nProxy-Authorization: Basic abc\r\nProxy-Connection: keep-alive\r\nX-Forwarded-For: 9.9.9.9\r\nForwarded: for=9.9.9.9\r\nVia: 1.1 proxy\r\nX-Real-IP: 9.9.9.9\r\nCF-Connecting-IP: 9.9.9.9\r\nX-Vercel-Id: iad1::123\r\nX-Relay-Secret: secret\r\nConnection: X-Foo\r\nX-Foo: bye\r\nUser-Agent: test\r\n\r\n";
         let mut headers = [httparse::EMPTY_HEADER; 16];
         let mut req = httparse::Request::new(&mut headers);
         assert!(req.parse(raw.as_bytes()).unwrap().is_complete());
@@ -922,9 +916,23 @@ mod tests {
         .unwrap();
         assert!(out.contains("Host: example.com"));
         assert!(out.contains("User-Agent: test"));
-        assert!(!out.contains("Proxy-Authorization"));
-        assert!(!out.contains("Proxy-Connection"));
-        assert!(!out.contains("X-Foo"));
+        for forbidden in [
+            "Proxy-Authorization",
+            "Proxy-Connection",
+            "X-Forwarded-For",
+            "Forwarded",
+            "Via",
+            "X-Real-IP",
+            "CF-Connecting-IP",
+            "X-Vercel-Id",
+            "X-Relay-Secret",
+            "X-Foo",
+        ] {
+            assert!(
+                !out.contains(forbidden),
+                "{forbidden} leaked in rewritten request: {out}"
+            );
+        }
     }
 
     #[tokio::test]

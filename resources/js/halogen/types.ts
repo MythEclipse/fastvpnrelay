@@ -87,6 +87,13 @@ export interface WatchdogRotationEntry {
     new_ip?: string;
 }
 
+export interface RegionLatencyEntry {
+    region: string;
+    profile: string;
+    latency_ms: number | null;
+    reachable: boolean;
+}
+
 export interface WatchdogStatus {
     ok?: boolean;
     profile?: string;
@@ -97,6 +104,12 @@ export interface WatchdogStatus {
     healthy?: boolean;
     last_rotate_at?: number;
     proxy_failures?: number;
+    prefer_fastest?: boolean;
+    latency_ms?: number | null;
+    fastest_region?: string | null;
+    fastest_profile?: string | null;
+    latency_checked_at?: number | null;
+    region_latencies?: RegionLatencyEntry[];
     rotations?: WatchdogRotationEntry[];
     status?: string;
     [key: string]: unknown;

@@ -42,6 +42,7 @@ export default function RelayDashboardPage({ props }: CustomPageProps<DashboardP
     const [error, setError] = useState<string | null>(null);
     const [live, setLive] = useState(true);
     const [rotating, setRotating] = useState(false);
+    const [optimizing, setOptimizing] = useState(false);
     const [notice, setNotice] = useState<{ ok: boolean; text: string } | null>(null);
 
     const abortRef = useRef<AbortController | null>(null);
@@ -120,6 +121,39 @@ export default function RelayDashboardPage({ props }: CustomPageProps<DashboardP
             setNotice({ ok: false, text: err instanceof Error ? err.message : 'Rotation request failed' });
         } finally {
             setRotating(false);
+        }
+    };
+
+    const handleOptimizeVpn = async () => {
+        if (optimizing || rotating) return;
+        setOptimizing(true);
+        setNotice(null);
+        try {
+            const xsrf = getCsrfToken();
+            const res = await fetch('/admin/api/optimize-vpn', {
+                method: 'POST',
+                credentials: 'same-origin',
+                headers: {
+                    Accept: 'application/json',
+                    'Content-Type': 'application/json',
+                    ...(xsrf ? { 'X-XSRF-TOKEN': xsrf } : {}),
+                },
+                body: JSON.stringify({ reason: 'halogen-optimize' }),
+            });
+            const data = (await res.json()) as {
+                ok: boolean;
+                message: string;
+                watchdog?: UsageStatsPayload['watchdog'];
+            };
+            setNotice({ ok: data.ok, text: data.message });
+            if (data.watchdog) {
+                setStats((prev) => (prev ? { ...prev, watchdog: data.watchdog ?? prev.watchdog } : prev));
+            }
+            void fetchStats(period, false);
+        } catch (err) {
+            setNotice({ ok: false, text: err instanceof Error ? err.message : 'Optimization request failed' });
+        } finally {
+            setOptimizing(false);
         }
     };
 
@@ -252,7 +286,9 @@ export default function RelayDashboardPage({ props }: CustomPageProps<DashboardP
                             totals={stats.totals}
                             watchdog={stats.watchdog}
                             rotating={rotating}
+                            optimizing={optimizing}
                             onRotate={handleRotateVpn}
+                            onOptimize={handleOptimizeVpn}
                         />
                     )}
 

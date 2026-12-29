@@ -14,7 +14,8 @@ use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use serde::Serialize;
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, RwLock, watch};
+use tokio::sync::{Mutex, RwLock, Semaphore, watch};
+use tokio::task::JoinSet;
 
 use crate::proxy::config::{Config, VpnProtocol};
 use crate::proxy::vpn::openvpn::OpenVpnTunnel;
@@ -23,6 +24,25 @@ use crate::proxy::vpn::wireguard::{WireGuardProfile, WireGuardTunnel};
 use crate::proxy::vpn::{ActiveTunnel, EgressDialer, VpnStream};
 
 const MAX_ROTATION_HISTORY: usize = 50;
+const MAX_PROBE_CONCURRENCY: usize = 32;
+const MAX_CONNECT_ATTEMPTS: usize = 5;
+const MIN_SWITCH_IMPROVEMENT_MS: u64 = 25;
+const MIN_SWITCH_IMPROVEMENT_RATIO: f64 = 0.75;
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct RegionLatency {
+    pub region: String,
+    pub profile: String,
+    pub latency_ms: Option<u64>,
+    pub reachable: bool,
+}
+
+struct LatencySnapshot {
+    checked_at: Instant,
+    checked_at_unix: u64,
+    profile_latencies: HashMap<String, u64>,
+    region_latencies: Vec<RegionLatency>,
+}
 
 #[derive(Clone, Debug, Serialize)]
 pub struct RotationRecord {
@@ -109,6 +129,7 @@ pub struct VpnManager {
     /// Dialing through one of these tunnels never touches the globally active
     /// tunnel (`active`), so a region selection applies per-request only.
     region_tunnels: RwLock<HashMap<String, ActiveTunnel>>,
+    latency: RwLock<Option<LatencySnapshot>>,
 }
 
 impl VpnManager {
@@ -131,6 +152,7 @@ impl VpnManager {
             proxy_failures: AtomicU64::new(0),
             cooldown,
             region_tunnels: RwLock::new(HashMap::new()),
+            latency: RwLock::new(None),
         })
     }
 
@@ -150,6 +172,7 @@ impl VpnManager {
             }
             let mut tick = tokio::time::interval(Duration::from_secs(10));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut last_optimize = Instant::now();
             loop {
                 tick.tick().await;
                 let needs_reconnect = {
@@ -164,13 +187,61 @@ impl VpnManager {
                     if let Err(err) = mgr.rotate_manual("auto_reconnect", true).await {
                         tracing::warn!(error = %err, "auto-reconnect attempt failed");
                     }
+                    last_optimize = Instant::now();
+                } else if mgr.cfg.vpn_prefer_fastest
+                    && mgr.cfg.vpn_latency_refresh_secs > 0
+                    && mgr.cfg.vpn_profile.is_none()
+                    && last_optimize.elapsed() >= Duration::from_secs(mgr.cfg.vpn_latency_refresh_secs)
+                {
+                    last_optimize = Instant::now();
+                    match mgr.optimize_fastest_inner("latency_optimize", true, false).await {
+                        Ok(true) => {
+                            tracing::info!(
+                                protocol = mgr.protocol(),
+                                "switched global VPN tunnel to a faster region"
+                            );
+                        }
+                        Ok(false) => {}
+                        Err(err) => {
+                            tracing::warn!(error = %err, "periodic latency optimization failed");
+                        }
+                    }
                 }
             }
         });
     }
 
     async fn connect_initial(&self, preferred: Option<&str>) -> Result<()> {
-        let profiles = self.refresh_profiles().await;
+        if let Some(name) = preferred {
+            let profiles = self.refresh_profiles().await;
+            if let Some(idx) = profiles
+                .iter()
+                .position(|p| p.file_name().and_then(|n| n.to_str()) == Some(name))
+            {
+                let path = profiles[idx].clone();
+                match self.connect_profile(&path).await {
+                    Ok(tunnel) => {
+                        let probed_ip = tunnel.netstack.probe_exit_ip().await.ok();
+                        {
+                            let mut state = self.rotation_state.lock().await;
+                            state.current_index = idx;
+                        }
+                        *self.exit_ip.write().await = probed_ip;
+                        *self.active.write().await = Some(tunnel);
+                        return Ok(());
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            profile = name,
+                            error = %err,
+                            "preferred VPN profile failed; selecting fastest reachable region"
+                        );
+                    }
+                }
+            }
+        }
+
+        let profiles = self.probe_and_rank_profiles().await;
         if profiles.is_empty() {
             bail!(
                 "no {} profiles found in {}",
@@ -178,23 +249,158 @@ impl VpnManager {
                 self.cfg.vpn_profiles_dir.display()
             );
         }
-        let idx = preferred
-            .and_then(|name| {
-                profiles
-                    .iter()
-                    .position(|p| p.file_name().and_then(|n| n.to_str()) == Some(name))
-            })
-            .unwrap_or(0);
-        let path = profiles[idx].clone();
-        let tunnel = self.connect_profile(&path).await?;
-        let probed_ip = tunnel.netstack.probe_exit_ip().await.ok();
+        let order = candidate_order(&profiles, None, true);
+        let (idx, tunnel, probed_ip) = self.connect_first_available(&profiles, &order).await?;
+        let active_name = tunnel.profile.clone();
+        let active_region = profile_region(&profiles[idx]);
+        let latency_ms = self
+            .latency
+            .read()
+            .await
+            .as_ref()
+            .and_then(|s| s.profile_latencies.get(&active_name).copied());
         {
             let mut state = self.rotation_state.lock().await;
             state.current_index = idx;
         }
         *self.exit_ip.write().await = probed_ip;
         *self.active.write().await = Some(tunnel);
+        tracing::info!(
+            protocol = self.protocol(),
+            profile = %active_name,
+            region = ?active_region,
+            latency_ms = ?latency_ms,
+            "connected initial global VPN tunnel"
+        );
         Ok(())
+    }
+
+    async fn probe_profile_rtt(protocol: VpnProtocol, path: PathBuf, timeout: Duration) -> Option<Duration> {
+        match protocol {
+            VpnProtocol::OpenVpn => {
+                let path_for_parse = path.clone();
+                let profile = tokio::task::spawn_blocking(move || OvpnProfile::from_file(&path_for_parse))
+                    .await
+                    .ok()?
+                    .ok()?;
+                OpenVpnTunnel::probe_rtt(&profile, timeout).await.ok()
+            }
+            VpnProtocol::WireGuard => {
+                let path_for_parse = path.clone();
+                let profile = tokio::task::spawn_blocking(move || WireGuardProfile::from_file(&path_for_parse))
+                    .await
+                    .ok()?
+                    .ok()?;
+                WireGuardTunnel::probe_rtt(&profile, timeout).await.ok()
+            }
+        }
+    }
+
+    async fn probe_and_rank_profiles(&self) -> Vec<PathBuf> {
+        let candidates = self.refresh_profiles().await;
+        if !self.cfg.vpn_prefer_fastest || candidates.is_empty() {
+            return candidates;
+        }
+        let timeout = Duration::from_secs(self.cfg.vpn_probe_timeout_secs.max(1));
+        let protocol = self.cfg.vpn_protocol;
+        let semaphore = Arc::new(Semaphore::new(MAX_PROBE_CONCURRENCY));
+        let mut join_set = JoinSet::new();
+
+        for path in candidates {
+            let sem = Arc::clone(&semaphore);
+            join_set.spawn(async move {
+                let _permit = sem.acquire_owned().await.ok();
+                let rtt = Self::probe_profile_rtt(protocol, path.clone(), timeout).await;
+                (path, rtt)
+            });
+        }
+
+        let mut results = Vec::new();
+        while let Some(res) = join_set.join_next().await {
+            if let Ok(item) = res {
+                results.push(item);
+            }
+        }
+
+        let probed_count = results.len();
+        let (ranked, profile_latencies, region_latencies) = rank_profiles(results);
+        let reachable_count = profile_latencies.len();
+        let fastest = region_latencies.iter().find(|r| r.reachable).cloned();
+
+        let checked_at_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        *self.profiles.write().await = ranked.clone();
+        *self.latency.write().await = Some(LatencySnapshot {
+            checked_at: Instant::now(),
+            checked_at_unix,
+            profile_latencies,
+            region_latencies,
+        });
+
+        tracing::info!(
+            protocol = self.protocol(),
+            probed = probed_count,
+            reachable = reachable_count,
+            fastest_region = ?fastest.as_ref().map(|r| r.region.as_str()),
+            fastest_profile = ?fastest.as_ref().map(|r| r.profile.as_str()),
+            fastest_latency_ms = ?fastest.as_ref().and_then(|r| r.latency_ms),
+            "completed multi-region VPN latency probe"
+        );
+        ranked
+    }
+
+    async fn ensure_host_ip(&self) -> Option<String> {
+        if let Some(cached) = self.host_ip.read().await.clone() {
+            return Some(cached);
+        }
+        if self.cfg.allow_private_targets {
+            return None;
+        }
+        let detected = probe_host_ip_direct().await;
+        if let Some(ref ip) = detected {
+            *self.host_ip.write().await = Some(ip.clone());
+        }
+        detected
+    }
+
+    async fn connect_first_available(
+        &self,
+        profiles: &[PathBuf],
+        order: &[usize],
+    ) -> Result<(usize, ActiveTunnel, Option<String>)> {
+        let host_ip = self.ensure_host_ip().await;
+        let mut last_err = None;
+        for &idx in order.iter().take(MAX_CONNECT_ATTEMPTS) {
+            let path = &profiles[idx];
+            match self.connect_profile(path).await {
+                Ok(tunnel) => {
+                    let exit_ip = tunnel.netstack.probe_exit_ip().await.ok();
+                    if is_egress_leaked(exit_ip.as_deref(), host_ip.as_deref()) {
+                        tracing::error!(
+                            profile = %tunnel.profile,
+                            exit_ip = ?exit_ip,
+                            host_ip = ?host_ip,
+                            "VPN tunnel egress IP matches host IP; rejecting leaked tunnel"
+                        );
+                        tunnel.shutdown();
+                        last_err = Some(anyhow::anyhow!("VPN tunnel {} leaked host IP", path.display()));
+                        continue;
+                    }
+                    return Ok((idx, tunnel, exit_ip));
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        profile = %path.display(),
+                        error = %err,
+                        "VPN candidate connection failed; trying next candidate"
+                    );
+                    last_err = Some(err);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("no reachable VPN profiles available")))
     }
 
     async fn refresh_profiles(&self) -> Vec<PathBuf> {
@@ -226,7 +432,45 @@ impl VpnManager {
     }
 
     async fn perform_rotation(&self, reason: &str) -> Result<()> {
-        let profiles = self.refresh_profiles().await;
+        let needs_refresh = if self.cfg.vpn_prefer_fastest {
+            if reason == "auto_reconnect" {
+                true
+            } else {
+                let guard = self.latency.read().await;
+                match guard.as_ref() {
+                    None => true,
+                    Some(snapshot) => {
+                        self.cfg.vpn_latency_refresh_secs > 0
+                            && snapshot.checked_at.elapsed() >= Duration::from_secs(self.cfg.vpn_latency_refresh_secs)
+                    }
+                }
+            }
+        } else {
+            false
+        };
+
+        let profiles = if needs_refresh {
+            self.probe_and_rank_profiles().await
+        } else {
+            let mut list = self.refresh_profiles().await;
+            if self.cfg.vpn_prefer_fastest
+                && let Some(snapshot) = self.latency.read().await.as_ref()
+            {
+                let latencies = &snapshot.profile_latencies;
+                list.sort_by(|a, b| {
+                    let la = latencies.get(profile_filename(a).as_str()).copied();
+                    let lb = latencies.get(profile_filename(b).as_str()).copied();
+                    match (la, lb) {
+                        (Some(da), Some(db)) => da.cmp(&db).then_with(|| a.cmp(b)),
+                        (Some(_), None) => std::cmp::Ordering::Less,
+                        (None, Some(_)) => std::cmp::Ordering::Greater,
+                        (None, None) => a.cmp(b),
+                    }
+                });
+                *self.profiles.write().await = list.clone();
+            }
+            list
+        };
         if profiles.is_empty() {
             bail!(
                 "no {} profiles found in {}",
@@ -234,15 +478,19 @@ impl VpnManager {
                 self.cfg.vpn_profiles_dir.display()
             );
         }
-        let next_idx = {
-            let state = self.rotation_state.lock().await;
-            (state.current_index + 1) % profiles.len()
-        };
-        let path = profiles[next_idx].clone();
-        let new_tunnel = self.connect_profile(&path).await?;
-        let new_ip = new_tunnel.netstack.probe_exit_ip().await.ok();
-        let new_profile = new_tunnel.profile.clone();
 
+        let current_name = {
+            let active = self.active.read().await;
+            active.as_ref().map(|t| t.profile.clone())
+        };
+        let order = candidate_order(&profiles, current_name.as_deref(), reason == "auto_reconnect");
+        let (next_idx, new_tunnel, new_ip) = self.connect_first_available(&profiles, &order).await?;
+        self.swap_active_tunnel(reason, next_idx, new_tunnel, new_ip).await;
+        Ok(())
+    }
+
+    async fn swap_active_tunnel(&self, reason: &str, new_idx: usize, new_tunnel: ActiveTunnel, new_ip: Option<String>) {
+        let new_profile = new_tunnel.profile.clone();
         let old_ip = self.exit_ip.read().await.clone();
         let old_profile = {
             let mut active = self.active.write().await;
@@ -258,7 +506,7 @@ impl VpnManager {
         *self.exit_ip.write().await = new_ip.clone();
         {
             let mut state = self.rotation_state.lock().await;
-            state.current_index = next_idx;
+            state.current_index = new_idx;
         }
         let mut history = self.rotations.lock().await;
         if history.len() >= MAX_ROTATION_HISTORY {
@@ -272,7 +520,106 @@ impl VpnManager {
             old_ip,
             new_ip,
         });
-        Ok(())
+    }
+
+    async fn optimize_fastest_inner(
+        &self,
+        reason: &str,
+        require_hysteresis: bool,
+        bypass_cooldown: bool,
+    ) -> Result<bool> {
+        let (waiter, tx) = {
+            let mut state = self.rotation_state.lock().await;
+            if !bypass_cooldown
+                && let Some(at) = state.last_rotated
+                && at.elapsed() < self.cooldown
+            {
+                return Ok(false);
+            }
+            if let Some((_, rx)) = &state.inflight {
+                (Some(rx.clone()), None)
+            } else {
+                let (tx, rx) = watch::channel(false);
+                state.inflight = Some((tx.clone(), rx));
+                (None, Some(tx))
+            }
+        };
+        if let Some(mut rx) = waiter {
+            while !*rx.borrow() {
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+            return Ok(false);
+        }
+        let Some(tx) = tx else {
+            return Ok(false);
+        };
+        let mut guard = InflightGuard {
+            state: Arc::clone(&self.rotation_state),
+            tx: Some(tx),
+            active: true,
+        };
+
+        let result: Result<bool> = async {
+            let profiles = self.probe_and_rank_profiles().await;
+            if profiles.is_empty() {
+                bail!(
+                    "no {} profiles found in {}",
+                    profile_extension(self.cfg.vpn_protocol),
+                    self.cfg.vpn_profiles_dir.display()
+                );
+            }
+
+            let (is_alive, active_profile) = {
+                let active = self.active.read().await;
+                match active.as_ref() {
+                    Some(t) => (t.is_alive(), Some(t.profile.clone())),
+                    None => (false, None),
+                }
+            };
+            let fastest_name = profile_filename(&profiles[0]);
+            let (fastest_ms, current_ms) = {
+                let snap = self.latency.read().await;
+                match snap.as_ref() {
+                    Some(s) => (
+                        s.profile_latencies.get(&fastest_name).copied(),
+                        active_profile
+                            .as_deref()
+                            .and_then(|name| s.profile_latencies.get(name).copied()),
+                    ),
+                    None => (None, None),
+                }
+            };
+
+            let Some(best_ms) = fastest_ms else {
+                if is_alive {
+                    return Ok(false);
+                }
+                let order = candidate_order(&profiles, None, true);
+                let (idx, tunnel, new_ip) = self.connect_first_available(&profiles, &order).await?;
+                self.swap_active_tunnel(reason, idx, tunnel, new_ip).await;
+                return Ok(true);
+            };
+
+            if is_alive && let Some(ref current_name) = active_profile {
+                if current_name == &fastest_name {
+                    return Ok(false);
+                }
+                if require_hysteresis && !should_switch_to_faster(current_ms, best_ms) {
+                    return Ok(false);
+                }
+            }
+
+            let order = candidate_order(&profiles, None, true);
+            let (idx, tunnel, new_ip) = self.connect_first_available(&profiles, &order).await?;
+            self.swap_active_tunnel(reason, idx, tunnel, new_ip).await;
+            Ok(true)
+        }
+        .await;
+
+        guard.finish(matches!(result, Ok(true))).await;
+        result
     }
 }
 
@@ -371,6 +718,11 @@ impl EgressDialer for VpnManager {
             result?;
             Ok(true)
         })
+    }
+
+    fn optimize_fastest(&self, reason: &str) -> Pin<Box<dyn Future<Output = Result<bool>> + Send + '_>> {
+        let reason = reason.to_owned();
+        Box::pin(async move { self.optimize_fastest_inner(&reason, false, true).await })
     }
 
     fn dial_region(
@@ -476,6 +828,25 @@ impl EgressDialer for VpnManager {
             let host_ip = self.host_ip.read().await.clone();
             let last_rotate_at = self.rotation_state.lock().await.last_rotated_unix;
             let rotations: Vec<RotationRecord> = self.rotations.lock().await.iter().cloned().collect();
+            let (active_latency_ms, fastest_region, fastest_profile, latency_checked_at, region_latencies) = {
+                let snap = self.latency.read().await;
+                match snap.as_ref() {
+                    Some(s) => {
+                        let active_ms = profile
+                            .as_deref()
+                            .and_then(|name| s.profile_latencies.get(name).copied());
+                        let fastest = s.region_latencies.iter().find(|r| r.reachable);
+                        (
+                            active_ms,
+                            fastest.map(|r| r.region.clone()),
+                            fastest.map(|r| r.profile.clone()),
+                            Some(s.checked_at_unix),
+                            s.region_latencies.clone(),
+                        )
+                    }
+                    None => (None, None, None, None, Vec::new()),
+                }
+            };
 
             json!({
                 "healthy": healthy,
@@ -485,9 +856,20 @@ impl EgressDialer for VpnManager {
                 "allowed_regions": self.cfg.vpn_allowed_regions,
                 "blocked_regions": self.cfg.vpn_blocked_regions,
                 "exclude_virtual": self.cfg.vpn_exclude_virtual,
+                "prefer_fastest": self.cfg.vpn_prefer_fastest,
+                "latency_ms": active_latency_ms,
+                "fastest_region": fastest_region,
+                "fastest_profile": fastest_profile,
+                "latency_checked_at": latency_checked_at,
+                "region_latencies": region_latencies,
                 "local_ip": local_ip,
                 "exit_ip": exit_ip,
                 "host_ip": host_ip,
+                "egress_verified": match (&exit_ip, &host_ip) {
+                    (Some(e), Some(h)) => Some(e != h),
+                    _ => None,
+                },
+                "dns_over_tunnel": self.cfg.vpn_dns_over_tunnel,
                 "proxy_failures": self.proxy_failures.load(Ordering::Relaxed),
                 "last_rotate_at": last_rotate_at,
                 "rotations": rotations,
@@ -556,6 +938,110 @@ fn normalize_region(region: Option<&str>) -> Option<String> {
         .map(str::trim)
         .filter(|code| !code.is_empty())
         .map(str::to_ascii_uppercase)
+}
+
+fn is_egress_leaked(exit_ip: Option<&str>, host_ip: Option<&str>) -> bool {
+    match (exit_ip.map(str::trim), host_ip.map(str::trim)) {
+        (Some(exit), Some(host)) if !exit.is_empty() && !host.is_empty() => exit == host,
+        _ => false,
+    }
+}
+
+async fn probe_host_ip_direct() -> Option<String> {
+    let client = wreq::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .ok()?;
+    for url in ["https://api.ipify.org", "https://ipv4.icanhazip.com"] {
+        if let Ok(resp) = client.get(url).send().await
+            && resp.status().is_success()
+            && let Ok(text) = resp.text().await
+        {
+            let trimmed = text.trim();
+            if trimmed.parse::<std::net::IpAddr>().is_ok() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn profile_filename(path: &Path) -> String {
+    path.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_owned()
+}
+
+/// Sort probed profiles by lowest RTT first (unreachable last), return the
+/// sorted list, per-profile latency map, and per-region best-latency summary.
+fn rank_profiles(
+    mut probes: Vec<(PathBuf, Option<Duration>)>,
+) -> (Vec<PathBuf>, HashMap<String, u64>, Vec<RegionLatency>) {
+    probes.sort_by(|(pa, ra), (pb, rb)| match (ra, rb) {
+        (Some(da), Some(db)) => da.cmp(db).then_with(|| pa.cmp(pb)),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => pa.cmp(pb),
+    });
+
+    let mut ranked = Vec::with_capacity(probes.len());
+    let mut profile_latencies = HashMap::new();
+    let mut region_latencies = Vec::new();
+    let mut seen_regions = std::collections::HashSet::new();
+
+    for (path, rtt) in probes {
+        let filename = profile_filename(&path);
+        let region = profile_region(&path).unwrap_or_else(|| filename.clone());
+        let latency_ms = rtt.map(|d| d.as_millis() as u64);
+        if let Some(ms) = latency_ms {
+            profile_latencies.insert(filename.clone(), ms);
+        }
+        if seen_regions.insert(region.clone()) {
+            region_latencies.push(RegionLatency {
+                region,
+                profile: filename,
+                latency_ms,
+                reachable: latency_ms.is_some(),
+            });
+        }
+        ranked.push(path);
+    }
+
+    (ranked, profile_latencies, region_latencies)
+}
+
+/// Return true when switching from `current_ms` to `best_ms` clears the
+/// hysteresis threshold (avoiding flapping on minor jitter).
+fn should_switch_to_faster(current_ms: Option<u64>, best_ms: u64) -> bool {
+    let Some(cur) = current_ms else {
+        return true;
+    };
+    best_ms.saturating_add(MIN_SWITCH_IMPROVEMENT_MS) <= cur
+        && (best_ms as f64) <= (cur as f64) * MIN_SWITCH_IMPROVEMENT_RATIO
+}
+
+/// Compute candidate profile indices for connection or rotation.
+fn candidate_order(profiles: &[PathBuf], current_profile: Option<&str>, prefer_fastest: bool) -> Vec<usize> {
+    let len = profiles.len();
+    if len == 0 {
+        return Vec::new();
+    }
+    if prefer_fastest || len == 1 {
+        return (0..len).collect();
+    }
+    let Some(current) = current_profile else {
+        return (0..len).collect();
+    };
+    let Some(pos) = profiles
+        .iter()
+        .position(|p| p.file_name().and_then(|n| n.to_str()) == Some(current))
+    else {
+        return (0..len).collect();
+    };
+    let mut order = Vec::with_capacity(len - 1);
+    for offset in 1..len {
+        order.push((pos + offset) % len);
+    }
+    order
 }
 
 /// Whether a profile filename marks a virtual location (e.g. "Virtual").
@@ -718,6 +1204,11 @@ mod tests {
             vpn_allowed_regions: Vec::new(),
             vpn_blocked_regions: Vec::new(),
             vpn_exclude_virtual: false,
+            vpn_prefer_fastest: true,
+            vpn_probe_timeout_secs: 2,
+            vpn_latency_refresh_secs: 0,
+            vpn_dns_over_tunnel: false,
+            relay_secret: None,
             tls_cert: PathBuf::from("/nonexistent.crt"),
             tls_key: PathBuf::from("/nonexistent.key"),
             tokens_file: PathBuf::from("/nonexistent-tokens.json"),
@@ -899,5 +1390,133 @@ mod tests {
         let pool = mgr.region_tunnels.read().await;
         assert_eq!(pool.len(), 1, "region pool unchanged (no duplicate tunnel)");
         assert!(pool.contains_key("SG"));
+    }
+
+    #[test]
+    fn rank_profiles_sorts_reachable_by_latency_and_deduplicates_regions() {
+        let probes = vec![
+            (PathBuf::from("NCVPN-US-NYC.ovpn"), Some(Duration::from_millis(180))),
+            (
+                PathBuf::from("NCVPN-SG-Singapore-1.ovpn"),
+                Some(Duration::from_millis(45)),
+            ),
+            (PathBuf::from("NCVPN-JP-Tokyo.ovpn"), None),
+            (
+                PathBuf::from("NCVPN-SG-Singapore-2.ovpn"),
+                Some(Duration::from_millis(20)),
+            ),
+            (PathBuf::from("NCVPN-AE-Dubai.ovpn"), None),
+        ];
+
+        let (ranked, map, regions) = rank_profiles(probes);
+        assert_eq!(
+            ranked,
+            vec![
+                PathBuf::from("NCVPN-SG-Singapore-2.ovpn"),
+                PathBuf::from("NCVPN-SG-Singapore-1.ovpn"),
+                PathBuf::from("NCVPN-US-NYC.ovpn"),
+                PathBuf::from("NCVPN-AE-Dubai.ovpn"),
+                PathBuf::from("NCVPN-JP-Tokyo.ovpn"),
+            ]
+        );
+        assert_eq!(map.get("NCVPN-SG-Singapore-2.ovpn"), Some(&20));
+        assert_eq!(map.get("NCVPN-SG-Singapore-1.ovpn"), Some(&45));
+        assert_eq!(map.get("NCVPN-US-NYC.ovpn"), Some(&180));
+        assert!(!map.contains_key("NCVPN-JP-Tokyo.ovpn"));
+
+        assert_eq!(regions.len(), 4);
+        assert_eq!(regions[0].region, "SG");
+        assert_eq!(regions[0].profile, "NCVPN-SG-Singapore-2.ovpn");
+        assert_eq!(regions[0].latency_ms, Some(20));
+        assert!(regions[0].reachable);
+        assert_eq!(regions[1].region, "US");
+        assert_eq!(regions[2].region, "AE");
+        assert!(!regions[2].reachable);
+        assert_eq!(regions[3].region, "JP");
+        assert!(!regions[3].reachable);
+    }
+
+    #[test]
+    fn should_switch_to_faster_applies_hysteresis() {
+        assert!(should_switch_to_faster(None, 50));
+        assert!(should_switch_to_faster(Some(180), 12));
+        assert!(should_switch_to_faster(Some(100), 70));
+        assert!(!should_switch_to_faster(Some(18), 12));
+        assert!(!should_switch_to_faster(Some(50), 35));
+    }
+
+    #[test]
+    fn candidate_order_handles_fastest_and_rotation_skip() {
+        let profiles = vec![
+            PathBuf::from("NCVPN-SG-Singapore.ovpn"),
+            PathBuf::from("NCVPN-JP-Tokyo.ovpn"),
+            PathBuf::from("NCVPN-US-NYC.ovpn"),
+        ];
+        assert_eq!(candidate_order(&profiles, None, true), vec![0, 1, 2]);
+        assert_eq!(
+            candidate_order(&profiles, Some("NCVPN-SG-Singapore.ovpn"), true),
+            vec![0, 1, 2]
+        );
+        assert_eq!(
+            candidate_order(&profiles, Some("NCVPN-SG-Singapore.ovpn"), false),
+            vec![1, 2]
+        );
+        assert_eq!(
+            candidate_order(&profiles, Some("NCVPN-JP-Tokyo.ovpn"), false),
+            vec![2, 0]
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_and_rank_profiles_detects_reachable_tcp_ovpn_and_ranks_unreachable_last() {
+        let dir = unit_region_dir("probe-rank");
+        let reachable_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let reachable_port = reachable_listener.local_addr().unwrap().port();
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_port = dead_listener.local_addr().unwrap().port();
+        drop(dead_listener);
+
+        let ovpn_tpl = |port: u16| {
+            format!(
+                "client\nproto tcp-client\nremote 127.0.0.1 {port}\n<ca>\n-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n</ca>\n"
+            )
+        };
+        std::fs::write(dir.join("NCVPN-AA-Dead.ovpn"), ovpn_tpl(dead_port)).unwrap();
+        std::fs::write(dir.join("NCVPN-SG-Live.ovpn"), ovpn_tpl(reachable_port)).unwrap();
+
+        let mut cfg = unit_cfg(dir);
+        cfg.vpn_protocol = VpnProtocol::OpenVpn;
+        cfg.vpn_prefer_fastest = true;
+        cfg.vpn_probe_timeout_secs = 2;
+        let mgr = VpnManager::new(Arc::new(cfg));
+
+        let ranked = mgr.probe_and_rank_profiles().await;
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(profile_filename(&ranked[0]), "NCVPN-SG-Live.ovpn");
+        assert_eq!(profile_filename(&ranked[1]), "NCVPN-AA-Dead.ovpn");
+
+        let status = mgr.status().await;
+        assert_eq!(status.get("fastest_region").and_then(Value::as_str), Some("SG"));
+        assert_eq!(
+            status.get("fastest_profile").and_then(Value::as_str),
+            Some("NCVPN-SG-Live.ovpn")
+        );
+        assert!(status.get("latency_checked_at").and_then(Value::as_u64).is_some());
+        let regions = status
+            .get("region_latencies")
+            .and_then(Value::as_array)
+            .expect("region_latencies array");
+        assert_eq!(regions.len(), 2);
+        assert_eq!(regions[0].get("reachable").and_then(Value::as_bool), Some(true));
+        assert!(regions[0].get("latency_ms").and_then(Value::as_u64).is_some());
+        assert_eq!(regions[1].get("reachable").and_then(Value::as_bool), Some(false));
+    }
+
+    #[test]
+    fn is_egress_leaked_detects_matching_host_ip() {
+        assert!(is_egress_leaked(Some("1.2.3.4"), Some("1.2.3.4")));
+        assert!(!is_egress_leaked(Some("5.6.7.8"), Some("1.2.3.4")));
+        assert!(!is_egress_leaked(None, Some("1.2.3.4")));
+        assert!(!is_egress_leaked(Some("1.2.3.4"), None));
     }
 }

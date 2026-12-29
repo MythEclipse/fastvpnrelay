@@ -146,6 +146,24 @@ async fn handle<S: AsyncReadExt + AsyncWriteExt + Unpin>(stream: &mut S, relay: 
                 }
             }
         }
+        ("POST", "/optimize") => {
+            let expected = load_admin_token(&relay);
+            if !token_matches(auth, expected.as_deref()) {
+                return respond(stream, 401, "Unauthorized").await;
+            }
+            let body_bytes = &buf[head_end..];
+            let reason = serde_json::from_slice::<serde_json::Value>(body_bytes)
+                .ok()
+                .and_then(|v| v.get("reason").and_then(|r| r.as_str()).map(str::to_string))
+                .unwrap_or_else(|| "admin_optimize".to_string());
+            match relay.vpn.optimize_fastest(&reason).await {
+                Ok(switched) => respond_json(stream, 200, &json!({"ok": true, "switched": switched})).await,
+                Err(err) => {
+                    tracing::warn!(error = %err, "admin latency optimization failed");
+                    respond_json(stream, 502, &json!({"ok": false, "error": format!("{err}")})).await
+                }
+            }
+        }
         _ => respond(stream, 404, "Not Found").await,
     }
 }

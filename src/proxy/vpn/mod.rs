@@ -1,6 +1,8 @@
 //! Pure native Rust VPN egress engine supporting both OpenVPN and WireGuard
 //! over a shared `smoltcp` userspace TCP/IP stack.
 
+pub mod bridge;
+pub mod dns;
 pub mod manager;
 pub mod netstack;
 pub mod openvpn;
@@ -58,6 +60,9 @@ pub trait EgressDialer: Send + Sync {
         reason: &str,
         bypass_cooldown: bool,
     ) -> Pin<Box<dyn Future<Output = Result<bool>> + Send + '_>>;
+    fn optimize_fastest(&self, _reason: &str) -> Pin<Box<dyn Future<Output = Result<bool>> + Send + '_>> {
+        Box::pin(async { Ok(false) })
+    }
     fn status(&self) -> Pin<Box<dyn Future<Output = Value> + Send + '_>>;
     fn cooldown_secs(&self) -> u64;
     fn auto_rotate_enabled(&self) -> bool;

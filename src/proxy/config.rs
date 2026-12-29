@@ -56,6 +56,11 @@ pub struct Config {
     pub vpn_allowed_regions: Vec<String>,
     pub vpn_blocked_regions: Vec<String>,
     pub vpn_exclude_virtual: bool,
+    pub vpn_prefer_fastest: bool,
+    pub vpn_probe_timeout_secs: u64,
+    pub vpn_latency_refresh_secs: u64,
+    pub vpn_dns_over_tunnel: bool,
+    pub relay_secret: Option<String>,
     pub tls_cert: PathBuf,
     pub tls_key: PathBuf,
     pub tokens_file: PathBuf,
@@ -93,6 +98,11 @@ struct ConfigFile {
     vpn_allowed_regions: Option<Vec<String>>,
     vpn_blocked_regions: Option<Vec<String>>,
     vpn_exclude_virtual: Option<bool>,
+    vpn_prefer_fastest: Option<bool>,
+    vpn_probe_timeout_secs: Option<u64>,
+    vpn_latency_refresh_secs: Option<u64>,
+    vpn_dns_over_tunnel: Option<bool>,
+    relay_secret: Option<String>,
     tls_cert: Option<PathBuf>,
     tls_key: Option<PathBuf>,
     tokens_file: Option<PathBuf>,
@@ -180,6 +190,19 @@ impl Config {
             vpn_allowed_regions: env_region_list("FASTVPNRELAY_VPN_ALLOWED_REGIONS", file.vpn_allowed_regions),
             vpn_blocked_regions: env_region_list("FASTVPNRELAY_VPN_BLOCKED_REGIONS", file.vpn_blocked_regions),
             vpn_exclude_virtual: env_bool("FASTVPNRELAY_VPN_EXCLUDE_VIRTUAL", file.vpn_exclude_virtual, false)?,
+            vpn_prefer_fastest: env_bool("FASTVPNRELAY_VPN_PREFER_FASTEST", file.vpn_prefer_fastest, true)?,
+            vpn_probe_timeout_secs: env_num("FASTVPNRELAY_VPN_PROBE_TIMEOUT_SECS", file.vpn_probe_timeout_secs, 3)?,
+            vpn_latency_refresh_secs: env_num(
+                "FASTVPNRELAY_VPN_LATENCY_REFRESH_SECS",
+                file.vpn_latency_refresh_secs,
+                300,
+            )?,
+            vpn_dns_over_tunnel: env_bool("FASTVPNRELAY_VPN_DNS_OVER_TUNNEL", file.vpn_dns_over_tunnel, true)?,
+            relay_secret: std::env::var("FASTVPNRELAY_RELAY_SECRET")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .or_else(|| file.relay_secret.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())),
             tls_cert: env_path("FASTVPNRELAY_TLS_CERT", file.tls_cert.as_deref(), DEFAULT_CERT),
             tls_key: env_path("FASTVPNRELAY_TLS_KEY", file.tls_key.as_deref(), DEFAULT_KEY),
             tokens_file: env_path(
