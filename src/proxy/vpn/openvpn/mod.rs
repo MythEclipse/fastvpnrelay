@@ -292,8 +292,7 @@ impl OpenVpnTunnel {
         }
 
         // 3. key_method = 2 key material exchange.
-        let mut pre_master = [0u8; 48];
-        rand::fill(&mut pre_master);
+        let pre_master: [u8; 48] = rand::random();
         let client_r1: [u8; 32] = rand::random();
         let client_r2: [u8; 32] = rand::random();
         let (user, pass) = credentials.cloned().unwrap_or_default();

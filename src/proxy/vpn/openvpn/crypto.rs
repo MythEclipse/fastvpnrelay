@@ -86,9 +86,7 @@ pub fn derive_master_secret(pre_master: &[u8; 48], client_r1: &[u8; 32], server_
     seed[..32].copy_from_slice(client_r1);
     seed[32..].copy_from_slice(server_r1);
     let out = tls1_prf(pre_master, b"OpenVPN master secret", &seed, 48);
-    let mut master = [0u8; 48];
-    master.copy_from_slice(&out);
-    master
+    out.as_slice().try_into().expect("48-byte master secret")
 }
 
 pub fn derive_key_expansion(
@@ -104,9 +102,7 @@ pub fn derive_key_expansion(
     seed.extend_from_slice(client_sid);
     seed.extend_from_slice(server_sid);
     let out = tls1_prf(master, b"OpenVPN key expansion", &seed, 256);
-    let mut keys = [0u8; 256];
-    keys.copy_from_slice(&out);
-    keys
+    out.as_slice().try_into().expect("256-byte key expansion")
 }
 
 pub fn compute_hmac(digest: AuthDigest, key: &[u8], data: &[u8]) -> Vec<u8> {
@@ -146,10 +142,8 @@ impl TlsAuthState {
             Some(0) => (&static_key[64..128], &static_key[192..256]),
             _ => (&static_key[64..128], &static_key[64..128]),
         };
-        let mut enc_key = [0u8; 64];
-        let mut dec_key = [0u8; 64];
-        enc_key.copy_from_slice(enc_slice);
-        dec_key.copy_from_slice(dec_slice);
+        let enc_key: [u8; 64] = enc_slice.try_into().expect("64-byte HMAC key");
+        let dec_key: [u8; 64] = dec_slice.try_into().expect("64-byte HMAC key");
         Self {
             digest,
             enc_key,
@@ -193,14 +187,10 @@ pub struct TlsCryptState {
 
 impl TlsCryptState {
     pub fn new(static_key: &[u8; 256]) -> Self {
-        let mut enc_cipher = [0u8; 32];
-        let mut enc_hmac = [0u8; 32];
-        let mut dec_cipher = [0u8; 32];
-        let mut dec_hmac = [0u8; 32];
-        enc_cipher.copy_from_slice(&static_key[0..32]);
-        enc_hmac.copy_from_slice(&static_key[64..96]);
-        dec_cipher.copy_from_slice(&static_key[128..160]);
-        dec_hmac.copy_from_slice(&static_key[192..224]);
+        let enc_cipher: [u8; 32] = static_key[0..32].try_into().expect("32-byte cipher key");
+        let enc_hmac: [u8; 32] = static_key[64..96].try_into().expect("32-byte HMAC key");
+        let dec_cipher: [u8; 32] = static_key[128..160].try_into().expect("32-byte cipher key");
+        let dec_hmac: [u8; 32] = static_key[192..224].try_into().expect("32-byte HMAC key");
         Self {
             enc_cipher,
             enc_hmac,
@@ -284,20 +274,13 @@ impl DataChannelCipher {
     /// Construct from the 256-byte OpenVPN key expansion (client direction).
     /// Layout: `[0..64] client cipher, [64..128] client hmac/iv, [128..192] server cipher, [192..256] server hmac/iv`.
     pub fn new(kind: CipherKind, digest: AuthDigest, key_material: &[u8; 256]) -> Self {
-        let mut enc_key = [0u8; 32];
-        let mut dec_key = [0u8; 32];
-        let mut enc_hmac = [0u8; 64];
-        let mut dec_hmac = [0u8; 64];
-        let mut enc_implicit_iv = [0u8; 8];
-        let mut dec_implicit_iv = [0u8; 8];
+        let enc_key: [u8; 32] = key_material[0..32].try_into().expect("32-byte enc key");
+        let enc_hmac: [u8; 64] = key_material[64..128].try_into().expect("64-byte enc HMAC key");
+        let enc_implicit_iv: [u8; 8] = key_material[64..72].try_into().expect("8-byte enc implicit IV");
 
-        enc_key.copy_from_slice(&key_material[0..32]);
-        enc_hmac.copy_from_slice(&key_material[64..128]);
-        enc_implicit_iv.copy_from_slice(&key_material[64..72]);
-
-        dec_key.copy_from_slice(&key_material[128..160]);
-        dec_hmac.copy_from_slice(&key_material[192..256]);
-        dec_implicit_iv.copy_from_slice(&key_material[192..200]);
+        let dec_key: [u8; 32] = key_material[128..160].try_into().expect("32-byte dec key");
+        let dec_hmac: [u8; 64] = key_material[192..256].try_into().expect("64-byte dec HMAC key");
+        let dec_implicit_iv: [u8; 8] = key_material[192..200].try_into().expect("8-byte dec implicit IV");
 
         let aead = match kind {
             CipherKind::Aes256Gcm => AeadPair::Aes256Gcm {
@@ -614,7 +597,7 @@ mod tests {
 
     #[test]
     fn tls_auth_sign_and_verify() {
-        let key = [0x5au8; 256];
+        let key: [u8; 256] = std::array::from_fn(|i| (i as u8).wrapping_mul(5) ^ 0x5a);
         let client = TlsAuthState::new(&key, AuthDigest::Sha256, Some(1));
         let server = TlsAuthState::new(&key, AuthDigest::Sha256, Some(0));
         let tag = client.sign(&[0x38, 1, 2, 3, 4, 5, 6, 7, 8], b"payload");

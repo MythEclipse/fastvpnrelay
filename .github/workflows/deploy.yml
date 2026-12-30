@@ -5,9 +5,13 @@ on:
         branches: [main]
     workflow_dispatch:
 
+permissions: {}
+
 jobs:
     build:
         runs-on: ubuntu-latest
+        permissions:
+            contents: read
         steps:
             - uses: actions/checkout@v7
 
