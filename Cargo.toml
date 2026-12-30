@@ -24,14 +24,14 @@ chacha20poly1305 = "0.11"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 clap = { version = "4.6", features = ["derive"] }
 ctr = "0.10"
-halogen = "0.7"
-halogen-react = "0.7"
+halogen = "0.8"
+halogen-react = "0.8"
 hex = "0.4"
 hmac = "0.13"
 httparse = "1.10"
 hyper = { version = "1.13", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "server"] }
-laravel-rust = { version = "0.5", features = ["database-sqlite"] }
+laravel-rust = { version = "0.7", features = ["database-sqlite"] }
 md-5 = "0.11"
 mimalloc = "3.7"
 rand = "0.10"
@@ -61,7 +61,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 wreq = { version = "6.0.0-rc.31", features = ["gzip", "brotli", "deflate", "zstd", "stream"] }
 
 [dev-dependencies]
-halogen = { version = "0.7", features = ["contract-checks"] }
+halogen = { version = "0.8", features = ["testing"] }
 tokio = { version = "1", features = ["full", "test-util"] }
 
 [profile.dev]
