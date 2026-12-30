@@ -1,7 +1,6 @@
 use halogen::{Action, ActionDefinition, ActionResult, Icon, Notification};
 use laravel::auth::{Ability, Access};
 
-use crate::admin::resources::RelayKeyResource;
 use crate::models::{RelayKey, User};
 use crate::policies::RelayKeyPolicy;
 use crate::proxy::auth::{generate_token, hash_token};
@@ -11,7 +10,9 @@ use crate::proxy::db_sync;
 #[derive(Action)]
 pub struct RotateKey;
 
-impl Action<RelayKeyResource> for RotateKey {
+impl Action for RotateKey {
+    type Model = RelayKey;
+    type User = User;
     type Input = ();
 
     fn definition(definition: ActionDefinition<RelayKey>) -> ActionDefinition<RelayKey> {
