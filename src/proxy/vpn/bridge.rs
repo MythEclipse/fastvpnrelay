@@ -47,12 +47,18 @@ pub async fn build_wreq_client(cfg: &Config, region: Option<&str>) -> Result<wre
         proxy = proxy.custom_http_headers(custom);
     }
 
+    let rotation_budget = cfg
+        .vpn_connect_timeout_secs
+        .saturating_add(cfg.vpn_probe_timeout_secs)
+        .saturating_add(5);
     wreq::Client::builder()
         .tls_options(tls)
         .proxy(proxy)
         .redirect(wreq::redirect::Policy::none())
         .referer(false)
-        .connect_timeout(Duration::from_secs(cfg.connect_timeout_secs.max(5)))
+        .connect_timeout(Duration::from_secs(
+            cfg.connect_timeout_secs.max(rotation_budget).max(5),
+        ))
         .read_timeout(Duration::from_secs(cfg.idle_timeout_secs.max(30)))
         .build()
         .context("building wreq client over VPN bridge")
@@ -158,8 +164,9 @@ async fn handle_conn(mut client: TcpStream, expected_secret: &str) -> Result<()>
         Err(_) => return write_status(&mut client, 403, "Forbidden").await,
     };
 
-    if region.is_none() {
-        vpn.wait_if_rotating().await;
+    match region.as_deref() {
+        Some(cc) => vpn.wait_if_region_rotating(cc).await,
+        None => vpn.wait_if_rotating().await,
     }
 
     let ips = match dns::resolve_targets_no_leak(vpn.as_ref(), cfg, &target, region.as_deref()).await {
@@ -172,16 +179,37 @@ async fn handle_conn(mut client: TcpStream, expected_secret: &str) -> Result<()>
         }
     };
 
-    let dest = SocketAddr::new(ips[0], target.port);
-    let mut upstream = match match region.as_deref() {
-        Some(cc) => vpn.dial_region(cc, dest).await,
-        None => vpn.dial(dest).await,
-    } {
-        Ok(s) => s,
-        Err(err) => {
-            tracing::debug!(error = %err, "wreq bridge VPN dial failed");
-            return write_status(&mut client, 502, "Bad Gateway").await;
+    let mut upstream_opt = None;
+    let mut last_err = None;
+    let max_attempts = 2usize;
+    for attempt in 0..max_attempts {
+        match region.as_deref() {
+            Some(cc) => vpn.wait_if_region_rotating(cc).await,
+            None => vpn.wait_if_rotating().await,
         }
+        let dest = SocketAddr::new(ips[attempt % ips.len()], target.port);
+        let res = match region.as_deref() {
+            Some(cc) => vpn.dial_region(cc, dest).await,
+            None => vpn.dial(dest).await,
+        };
+        match res {
+            Ok(s) => {
+                upstream_opt = Some(s);
+                break;
+            }
+            Err(err) => {
+                last_err = Some(err);
+                if attempt + 1 < max_attempts {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            }
+        }
+    }
+    let Some(mut upstream) = upstream_opt else {
+        if let Some(err) = last_err {
+            tracing::debug!(error = %err, "wreq bridge VPN dial failed");
+        }
+        return write_status(&mut client, 502, "Bad Gateway").await;
     };
 
     let leftover = &bytes[head_end..];

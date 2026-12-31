@@ -54,6 +54,9 @@ impl ActiveTunnel {
 pub trait EgressDialer: Send + Sync {
     fn dial(&self, target: SocketAddr) -> Pin<Box<dyn Future<Output = Result<VpnStream>> + Send + '_>>;
     fn wait_if_rotating(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
+    fn wait_if_region_rotating(&self, _region: &str) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async {})
+    }
     fn rotate(&self, reason: &str, force: bool) -> Pin<Box<dyn Future<Output = Result<bool>> + Send + '_>>;
     fn rotate_manual(
         &self,

@@ -30,6 +30,9 @@ vpn_connect_timeout_secs = 20
 # for global egress startup, reconnect, and periodic background optimization.
 # Env overrides: FASTVPNRELAY_VPN_PREFER_FASTEST, FASTVPNRELAY_VPN_PROBE_TIMEOUT_SECS, FASTVPNRELAY_VPN_LATENCY_REFRESH_SECS
 # vpn_prefer_fastest = true
+# Number of regions to keep connected simultaneously (1 active + hot standbys for <1ms rotation).
+# Env override: FASTVPNRELAY_VPN_WARM_POOL_SIZE (set to 1 to disable standbys)
+# vpn_warm_pool_size = 3
 # vpn_probe_timeout_secs = 3
 # vpn_latency_refresh_secs = 300
 # Resolve target DNS strictly over the VPN tunnel (TCP 1.1.1.1:53 / 8.8.8.8:53)

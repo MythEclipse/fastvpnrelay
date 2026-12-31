@@ -132,6 +132,7 @@ fn init_globals() -> Arc<RelayTestDialer> {
                 vpn_blocked_regions: Vec::new(),
                 vpn_exclude_virtual: false,
                 vpn_prefer_fastest: true,
+                vpn_warm_pool_size: 3,
                 vpn_probe_timeout_secs: 2,
                 vpn_latency_refresh_secs: 0,
                 vpn_dns_over_tunnel: false,

@@ -222,6 +222,10 @@ pub async fn resolve_targets_no_leak(
     }
 
     for dns_addr in DNS_UPSTREAMS {
+        match region {
+            Some(cc) => vpn.wait_if_region_rotating(cc).await,
+            None => vpn.wait_if_rotating().await,
+        }
         let dial_fut = async {
             let mut stream = match region {
                 Some(cc) => vpn.dial_region(cc, dns_addr).await?,

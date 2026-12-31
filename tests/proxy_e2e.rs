@@ -40,6 +40,7 @@ fn test_config(tokens: &Path, allow_private: bool) -> Config {
         vpn_blocked_regions: Vec::new(),
         vpn_exclude_virtual: false,
         vpn_prefer_fastest: true,
+        vpn_warm_pool_size: 3,
         vpn_probe_timeout_secs: 2,
         vpn_latency_refresh_secs: 0,
         vpn_dns_over_tunnel: false,
@@ -511,4 +512,98 @@ async fn failing_vpn_dial_returns_502() {
         elapsed < std::time::Duration::from_secs(8),
         "expected prompt 502 on failing VPN dial, took {elapsed:?}"
     );
+}
+
+struct WaitingRotationDialer {
+    rot_rx: tokio::sync::watch::Receiver<bool>,
+}
+
+impl EgressDialer for WaitingRotationDialer {
+    fn dial(&self, target: SocketAddr) -> Pin<Box<dyn Future<Output = anyhow::Result<VpnStream>> + Send + '_>> {
+        let ready = *self.rot_rx.borrow();
+        Box::pin(async move {
+            if !ready {
+                return Err(anyhow::anyhow!("still rotating"));
+            }
+            let stream = TcpStream::connect(target).await?;
+            Ok(Box::new(stream) as VpnStream)
+        })
+    }
+
+    fn wait_if_rotating(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        let mut rx = self.rot_rx.clone();
+        Box::pin(async move {
+            while !*rx.borrow() {
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+    }
+
+    fn rotate(&self, _reason: &str, _force: bool) -> Pin<Box<dyn Future<Output = anyhow::Result<bool>> + Send + '_>> {
+        Box::pin(async { Ok(false) })
+    }
+
+    fn rotate_manual(
+        &self,
+        _reason: &str,
+        _bypass_cooldown: bool,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<bool>> + Send + '_>> {
+        Box::pin(async { Ok(false) })
+    }
+
+    fn status(&self) -> Pin<Box<dyn Future<Output = serde_json::Value> + Send + '_>> {
+        let ready = *self.rot_rx.borrow();
+        Box::pin(async move { json!({ "healthy": ready, "rotating": !ready, "protocol": "test" }) })
+    }
+
+    fn cooldown_secs(&self) -> u64 {
+        5
+    }
+
+    fn auto_rotate_enabled(&self) -> bool {
+        false
+    }
+
+    fn protocol(&self) -> &'static str {
+        "test"
+    }
+}
+
+#[tokio::test]
+async fn proxy_request_waits_while_rotation_in_flight() {
+    let echo = spawn_echo_server().await;
+    let (rot_tx, rot_rx) = tokio::sync::watch::channel(false);
+    let dialer = Arc::new(WaitingRotationDialer { rot_rx });
+    let (relay_addr, token, _relay) =
+        start_relay_with_dialer(test_config(&temp_dir("t9").join("tokens.json"), true), None, dialer).await;
+
+    let started = std::time::Instant::now();
+    let complete_task = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let _ = rot_tx.send(true);
+    });
+
+    let mut s = TcpStream::connect(relay_addr).await.unwrap();
+    let req = format!(
+        "CONNECT 127.0.0.1:{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nProxy-Authorization: Bearer {token}\r\n\r\n",
+        echo.port(),
+        echo.port()
+    );
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut head = [0u8; 128];
+    let n = s.read(&mut head).await.unwrap();
+    let head = String::from_utf8_lossy(&head[..n]).to_string();
+    assert!(head.starts_with("HTTP/1.1 200 Connection established"), "got {head}");
+    assert!(
+        started.elapsed() >= std::time::Duration::from_millis(60),
+        "expected request to wait for rotation, elapsed {:?}",
+        started.elapsed()
+    );
+    s.write_all(b"after rotate").await.unwrap();
+    let mut reply = [0u8; 64];
+    let n = s.read(&mut reply).await.unwrap();
+    assert_eq!(&reply[..n], b"AFTER ROTATE");
+    complete_task.await.unwrap();
 }

@@ -484,6 +484,7 @@ impl Relay {
         for attempt in 0..max_attempts {
             let ip = ips[attempt % ips.len()];
             let dest = SocketAddr::new(ip, target.port);
+            self.vpn.wait_if_rotating().await;
             match self.vpn.dial(dest).await {
                 Ok(stream) => {
                     selected = Some((stream, ip));

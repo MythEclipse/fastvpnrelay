@@ -28,6 +28,7 @@ static DIALER: OnceLock<Arc<RegionTestDialer>> = OnceLock::new();
 /// global `dial` was not.
 struct RegionTestDialer {
     dialed_regions: Arc<Mutex<Vec<String>>>,
+    waited_regions: Arc<Mutex<Vec<String>>>,
     global_dials: Arc<Mutex<u32>>,
 }
 
@@ -35,12 +36,17 @@ impl RegionTestDialer {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             dialed_regions: Arc::new(Mutex::new(Vec::new())),
+            waited_regions: Arc::new(Mutex::new(Vec::new())),
             global_dials: Arc::new(Mutex::new(0)),
         })
     }
 
     fn dialed_regions(&self) -> Vec<String> {
         self.dialed_regions.lock().unwrap().clone()
+    }
+
+    fn waited_regions(&self) -> Vec<String> {
+        self.waited_regions.lock().unwrap().clone()
     }
 
     fn global_dials(&self) -> u32 {
@@ -78,6 +84,14 @@ impl EgressDialer for RegionTestDialer {
 
     fn wait_if_rotating(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(async {})
+    }
+
+    fn wait_if_region_rotating(&self, region: &str) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        let waited = self.waited_regions.clone();
+        let region = region.to_owned();
+        Box::pin(async move {
+            waited.lock().unwrap().push(region);
+        })
     }
 
     fn rotate(&self, _reason: &str, _force: bool) -> Pin<Box<dyn Future<Output = anyhow::Result<bool>> + Send + '_>> {
@@ -152,6 +166,7 @@ fn test_config(profiles_dir: PathBuf, tokens: &std::path::Path, allow_private: b
         vpn_blocked_regions: Vec::new(),
         vpn_exclude_virtual: false,
         vpn_prefer_fastest: true,
+        vpn_warm_pool_size: 3,
         vpn_probe_timeout_secs: 2,
         vpn_latency_refresh_secs: 0,
         vpn_dns_over_tunnel: false,
@@ -445,5 +460,28 @@ async fn region_endpoint_requires_valid_key_when_present(app: Application) -> la
         .await;
 
     assert_eq!(res.status(), 401);
+    Ok(())
+}
+
+#[laravel::test]
+async fn region_endpoint_waits_for_region_rotation_before_dialing(app: Application) -> laravel::Result<()> {
+    init_globals();
+    let echo_addr = spawn_echo().await;
+    let auth = auth_header().await?;
+
+    let res = app
+        .post("/api/region")
+        .header("authorization", &auth)
+        .json(json!({
+            "region": "SG",
+            "target": "127.0.0.1",
+            "port": echo_addr.port(),
+            "method": "GET",
+            "path": "/wait-check",
+        }))
+        .await;
+
+    assert_eq!(res.status(), 200);
+    assert!(dialer().waited_regions().iter().any(|r| r == "SG"));
     Ok(())
 }

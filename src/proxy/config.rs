@@ -57,6 +57,7 @@ pub struct Config {
     pub vpn_blocked_regions: Vec<String>,
     pub vpn_exclude_virtual: bool,
     pub vpn_prefer_fastest: bool,
+    pub vpn_warm_pool_size: usize,
     pub vpn_probe_timeout_secs: u64,
     pub vpn_latency_refresh_secs: u64,
     pub vpn_dns_over_tunnel: bool,
@@ -99,6 +100,7 @@ struct ConfigFile {
     vpn_blocked_regions: Option<Vec<String>>,
     vpn_exclude_virtual: Option<bool>,
     vpn_prefer_fastest: Option<bool>,
+    vpn_warm_pool_size: Option<usize>,
     vpn_probe_timeout_secs: Option<u64>,
     vpn_latency_refresh_secs: Option<u64>,
     vpn_dns_over_tunnel: Option<bool>,
@@ -191,6 +193,7 @@ impl Config {
             vpn_blocked_regions: env_region_list("FASTVPNRELAY_VPN_BLOCKED_REGIONS", file.vpn_blocked_regions),
             vpn_exclude_virtual: env_bool("FASTVPNRELAY_VPN_EXCLUDE_VIRTUAL", file.vpn_exclude_virtual, false)?,
             vpn_prefer_fastest: env_bool("FASTVPNRELAY_VPN_PREFER_FASTEST", file.vpn_prefer_fastest, true)?,
+            vpn_warm_pool_size: env_num("FASTVPNRELAY_VPN_WARM_POOL_SIZE", file.vpn_warm_pool_size, 3)?.max(1),
             vpn_probe_timeout_secs: env_num("FASTVPNRELAY_VPN_PROBE_TIMEOUT_SECS", file.vpn_probe_timeout_secs, 3)?,
             vpn_latency_refresh_secs: env_num(
                 "FASTVPNRELAY_VPN_LATENCY_REFRESH_SECS",

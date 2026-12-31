@@ -165,7 +165,12 @@ pub async fn store(request: Request) -> laravel::Result<(StatusCode, HeaderMap, 
 
     // Dial through the region-specific tunnel only. This never touches the
     // globally active tunnel or rotation state.
-    let connect_timeout = Duration::from_secs(cfg.tunnel_connect_timeout_secs.max(1));
+    vpn.wait_if_region_rotating(&region).await;
+    let connect_timeout = Duration::from_secs(
+        cfg.vpn_connect_timeout_secs
+            .saturating_add(cfg.tunnel_connect_timeout_secs)
+            .max(1),
+    );
     let mut stream = match tokio::time::timeout(connect_timeout, vpn.dial_region(&region, dest)).await {
         Ok(Ok(stream)) => stream,
         Ok(Err(err)) => {
