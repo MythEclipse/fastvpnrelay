@@ -323,9 +323,9 @@ pub async fn rotate_vpn(Authenticated(user): Authenticated<User>, request: Reque
     if !AdminPolicy::view_panel(&user) {
         return Err(laravel::abort(403));
     }
-    let reason = request
-        .json::<Value>()
-        .ok()
+    let body = request.json::<Value>().ok();
+    let reason = body
+        .as_ref()
         .and_then(|v| {
             v.get("reason")
                 .and_then(Value::as_str)
@@ -334,6 +334,14 @@ pub async fn rotate_vpn(Authenticated(user): Authenticated<User>, request: Reque
         })
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "halogen-panel".to_owned());
+    let target = body.as_ref().and_then(|v| {
+        v.get("profile")
+            .or_else(|| v.get("region"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    });
     let Some(vpn) = db_sync::vpn() else {
         return Ok(Json(json!({
             "ok": false,
@@ -341,7 +349,11 @@ pub async fn rotate_vpn(Authenticated(user): Authenticated<User>, request: Reque
             "message": "Native VPN engine is not running.",
         })));
     };
-    match vpn.rotate_manual(&reason, true).await {
+    let result = match target.as_deref() {
+        Some(t) => vpn.switch_profile(t, &reason).await,
+        None => vpn.rotate_manual(&reason, true).await,
+    };
+    match result {
         Ok(true) => {
             let watchdog = tokio::time::timeout(Duration::from_secs(4), vpn.status()).await.ok();
             let exit_ip = watchdog.as_ref().and_then(|w| w.get("exit_ip")).and_then(Value::as_str);
@@ -361,7 +373,11 @@ pub async fn rotate_vpn(Authenticated(user): Authenticated<User>, request: Reque
         Ok(false) => Ok(Json(json!({
             "ok": true,
             "rotated": false,
-            "message": "Rotation skipped (already in progress).",
+            "message": if target.is_some() {
+                "Already connected to that profile (or switch in progress)."
+            } else {
+                "Rotation skipped (already in progress)."
+            },
         }))),
         Err(err) => Ok(Json(json!({
             "ok": false,

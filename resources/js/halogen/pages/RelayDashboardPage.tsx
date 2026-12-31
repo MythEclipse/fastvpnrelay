@@ -91,12 +91,16 @@ export default function RelayDashboardPage({ props }: CustomPageProps<DashboardP
         return () => clearInterval(timer);
     }, [live, period, fetchStats]);
 
-    const handleRotateVpn = async (reason?: string) => {
+    const handleRotateVpn = async (reason?: string, target?: { profile?: string; region?: string }) => {
         if (rotating) return;
         setRotating(true);
         setNotice(null);
         try {
             const xsrf = getCsrfToken();
+            const payload: Record<string, string> = {};
+            if (reason) payload.reason = reason;
+            if (target?.profile) payload.profile = target.profile;
+            else if (target?.region) payload.region = target.region;
             const res = await fetch('/admin/api/rotate-vpn', {
                 method: 'POST',
                 credentials: 'same-origin',
@@ -105,7 +109,7 @@ export default function RelayDashboardPage({ props }: CustomPageProps<DashboardP
                     'Content-Type': 'application/json',
                     ...(xsrf ? { 'X-XSRF-TOKEN': xsrf } : {}),
                 },
-                body: JSON.stringify(reason ? { reason } : {}),
+                body: JSON.stringify(payload),
             });
             const data = (await res.json()) as {
                 ok: boolean;

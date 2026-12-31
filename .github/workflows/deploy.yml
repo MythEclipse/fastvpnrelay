@@ -40,8 +40,9 @@ jobs:
                   cp config/fastvpnrelay.toml dist/fastvpnrelay.toml
                   cp -r resources dist/resources
                   cp -r public dist/public
+                  cp -r config/profiles dist/profiles
                   tar -czf dist/fastvpnrelay-linux-amd64.tar.gz -C dist \
-                    fastvpnrelay fastvpnrelay.service fastvpnrelay.toml resources public
+                    fastvpnrelay fastvpnrelay.service fastvpnrelay.toml resources public profiles
 
             - uses: actions/upload-artifact@v7
               with:

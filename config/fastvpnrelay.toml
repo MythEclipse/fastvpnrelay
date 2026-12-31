@@ -22,6 +22,7 @@ vpn_profiles_dir = "/etc/fastvpnrelay/profiles"
 vpn_auth_file = "/etc/fastvpnrelay/vpn.auth"
 vpn_connect_timeout_secs = 20
 # Optional region filtering (2-letter ISO codes, case-insensitive).
+# All 112 regions (302 TCP + UDP profiles) are bundled in config/profiles/ and active by default when unset.
 # Env overrides: FASTVPNRELAY_VPN_ALLOWED_REGIONS, FASTVPNRELAY_VPN_BLOCKED_REGIONS, FASTVPNRELAY_VPN_EXCLUDE_VIRTUAL
 # vpn_allowed_regions = ["AE", "SG", "JP", "MY", "HK", "TW", "KR", "US", "DE", "NL", "UK", "CA"]
 # vpn_blocked_regions = ["AU", "AZ", "BA", "BD", "BE", "BG"]

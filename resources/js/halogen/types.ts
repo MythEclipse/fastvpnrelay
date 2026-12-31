@@ -94,14 +94,63 @@ export interface RegionLatencyEntry {
     reachable: boolean;
 }
 
+export interface RegionSubLocation {
+    location: string;
+    is_virtual: boolean;
+    best_profile: string;
+    best_transport: string | null;
+    latency_ms: number | null;
+    reachable: boolean;
+    tcp_profile: string | null;
+    tcp_latency_ms: number | null;
+    udp_profile: string | null;
+    udp_latency_ms: number | null;
+}
+
+export interface RegionGroup {
+    region: string;
+    best_profile: string;
+    best_location: string;
+    best_transport: string | null;
+    latency_ms: number | null;
+    reachable: boolean;
+    sub_count: number;
+    profile_count: number;
+    has_tcp: boolean;
+    has_udp: boolean;
+    all_virtual: boolean;
+    locations: RegionSubLocation[];
+}
+
+export interface WarmStandbyEntry {
+    profile: string;
+    region: string | null;
+    location?: string;
+    transport?: string | null;
+    exit_ip: string | null;
+    local_ip: string;
+    alive: boolean;
+}
+
 export interface WatchdogStatus {
     ok?: boolean;
     profile?: string;
+    active_region?: string | null;
+    active_location?: string | null;
+    active_transport?: string | null;
     ip?: string;
     exit_ip?: string;
     host_ip?: string;
     country?: string;
     healthy?: boolean;
+    rotating?: boolean;
+    profiles_available?: number;
+    regions_available?: number;
+    available_regions?: string[];
+    regions?: RegionGroup[];
+    warm_pool_target?: number;
+    active_regions_count?: number;
+    warm_standbys?: WarmStandbyEntry[];
     last_rotate_at?: number;
     proxy_failures?: number;
     prefer_fastest?: boolean;

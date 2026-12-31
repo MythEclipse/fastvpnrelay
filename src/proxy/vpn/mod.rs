@@ -66,6 +66,9 @@ pub trait EgressDialer: Send + Sync {
     fn optimize_fastest(&self, _reason: &str) -> Pin<Box<dyn Future<Output = Result<bool>> + Send + '_>> {
         Box::pin(async { Ok(false) })
     }
+    fn switch_profile(&self, _target: &str, _reason: &str) -> Pin<Box<dyn Future<Output = Result<bool>> + Send + '_>> {
+        Box::pin(async { bail!("direct profile switching is not supported by this dialer") })
+    }
     fn status(&self) -> Pin<Box<dyn Future<Output = Value> + Send + '_>>;
     fn cooldown_secs(&self) -> u64;
     fn auto_rotate_enabled(&self) -> bool;

@@ -24,7 +24,7 @@ use crate::proxy::vpn::wireguard::{WireGuardProfile, WireGuardTunnel};
 use crate::proxy::vpn::{ActiveTunnel, EgressDialer, VpnStream};
 
 const MAX_ROTATION_HISTORY: usize = 50;
-const MAX_PROBE_CONCURRENCY: usize = 32;
+const MAX_PROBE_CONCURRENCY: usize = 64;
 const MAX_CONNECT_ATTEMPTS: usize = 5;
 const MIN_SWITCH_IMPROVEMENT_MS: u64 = 25;
 const MIN_SWITCH_IMPROVEMENT_RATIO: f64 = 0.75;
@@ -35,6 +35,44 @@ pub struct RegionLatency {
     pub profile: String,
     pub latency_ms: Option<u64>,
     pub reachable: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProfileMeta {
+    pub region: Option<String>,
+    pub location: String,
+    pub transport: Option<&'static str>,
+    pub is_virtual: bool,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct RegionSubLocation {
+    pub location: String,
+    pub is_virtual: bool,
+    pub best_profile: String,
+    pub best_transport: Option<&'static str>,
+    pub latency_ms: Option<u64>,
+    pub reachable: bool,
+    pub tcp_profile: Option<String>,
+    pub tcp_latency_ms: Option<u64>,
+    pub udp_profile: Option<String>,
+    pub udp_latency_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct RegionGroup {
+    pub region: String,
+    pub best_profile: String,
+    pub best_location: String,
+    pub best_transport: Option<&'static str>,
+    pub latency_ms: Option<u64>,
+    pub reachable: bool,
+    pub sub_count: usize,
+    pub profile_count: usize,
+    pub has_tcp: bool,
+    pub has_udp: bool,
+    pub all_virtual: bool,
+    pub locations: Vec<RegionSubLocation>,
 }
 
 struct LatencySnapshot {
@@ -1113,6 +1151,150 @@ impl EgressDialer for VpnManager {
         Box::pin(async move { self.optimize_fastest_inner(&reason, false, true).await })
     }
 
+    fn switch_profile(&self, target: &str, reason: &str) -> Pin<Box<dyn Future<Output = Result<bool>> + Send + '_>> {
+        let target = target.trim().to_owned();
+        let reason = reason.to_owned();
+        Box::pin(async move {
+            if target.is_empty() {
+                bail!("target profile or region is required");
+            }
+            let (waiter, tx) = {
+                let mut state = self.rotation_state.lock().await;
+                if let Some((_, rx)) = &state.inflight {
+                    (Some(rx.clone()), None)
+                } else {
+                    let (tx, rx) = watch::channel(false);
+                    state.inflight = Some((tx.clone(), rx));
+                    (None, Some(tx))
+                }
+            };
+            if let Some(mut rx) = waiter {
+                while !*rx.borrow() {
+                    if rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+                return Ok(false);
+            }
+            let Some(tx) = tx else {
+                return Ok(false);
+            };
+            let mut guard = InflightGuard {
+                state: Arc::clone(&self.rotation_state),
+                tx: Some(tx),
+                active: true,
+            };
+
+            let result: Result<bool> = async {
+                let mut profiles = self.profiles.read().await.clone();
+                if profiles.is_empty() {
+                    profiles = self.refresh_profiles().await;
+                }
+                if profiles.is_empty() {
+                    bail!(
+                        "no {} profiles found in {}",
+                        profile_extension(self.cfg.vpn_protocol),
+                        self.cfg.vpn_profiles_dir.display()
+                    );
+                }
+
+                let is_region_code = target.len() == 2 && target.bytes().all(|b| b.is_ascii_alphabetic());
+                let (selected_indices, exact_profile): (Vec<usize>, Option<String>) = if is_region_code {
+                    let code = target.to_ascii_uppercase();
+                    if !self.cfg.vpn_allowed_regions.is_empty()
+                        && !self
+                            .cfg
+                            .vpn_allowed_regions
+                            .iter()
+                            .any(|a| a.eq_ignore_ascii_case(&code))
+                    {
+                        bail!("no VPN profiles available for region {code}");
+                    }
+                    if self
+                        .cfg
+                        .vpn_blocked_regions
+                        .iter()
+                        .any(|b| b.eq_ignore_ascii_case(&code))
+                    {
+                        bail!("no VPN profiles available for region {code}");
+                    }
+                    let mut matches: Vec<usize> = profiles
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, p)| profile_region(p).as_deref() == Some(code.as_str()))
+                        .filter(|(_, p)| !self.cfg.vpn_exclude_virtual || !is_virtual_profile(p))
+                        .map(|(i, _)| i)
+                        .collect();
+                    if matches.is_empty() {
+                        bail!("no VPN profiles available for region {code}");
+                    }
+                    if let Some(snapshot) = self.latency.read().await.as_ref() {
+                        let lat = &snapshot.profile_latencies;
+                        matches.sort_by(|&a, &b| {
+                            let la = lat.get(profile_filename(&profiles[a]).as_str()).copied();
+                            let lb = lat.get(profile_filename(&profiles[b]).as_str()).copied();
+                            match (la, lb) {
+                                (Some(da), Some(db)) => da.cmp(&db).then_with(|| profiles[a].cmp(&profiles[b])),
+                                (Some(_), None) => std::cmp::Ordering::Less,
+                                (None, Some(_)) => std::cmp::Ordering::Greater,
+                                (None, None) => profiles[a].cmp(&profiles[b]),
+                            }
+                        });
+                    }
+                    (matches, None)
+                } else {
+                    let Some(idx) = profiles.iter().position(|p| profile_filename(p) == target) else {
+                        bail!("profile '{target}' not found in allowed profiles");
+                    };
+                    (vec![idx], Some(target.clone()))
+                };
+
+                if let Some(ref exact) = exact_profile {
+                    let already_active = self
+                        .active
+                        .read()
+                        .await
+                        .as_ref()
+                        .is_some_and(|t| t.is_alive() && t.profile == *exact);
+                    if already_active {
+                        return Ok(false);
+                    }
+                }
+
+                for &idx in &selected_indices {
+                    let name = profile_filename(&profiles[idx]);
+                    if let Some(warm) = self.take_standby_by_profile(&name).await {
+                        tracing::info!(
+                            protocol = self.protocol(),
+                            profile = %warm.tunnel.profile,
+                            region = ?warm.region,
+                            exit_ip = ?warm.exit_ip,
+                            reason = reason,
+                            "promoted warm standby VPN tunnel for targeted switch"
+                        );
+                        self.swap_active_tunnel(&reason, warm.profile_index, warm.tunnel, warm.exit_ip)
+                            .await;
+                        if self.standby_target() > 0 {
+                            self.warm_refill_notify.notify_one();
+                        }
+                        return Ok(true);
+                    }
+                }
+
+                let (idx, tunnel, new_ip) = self.connect_first_available(&profiles, &selected_indices).await?;
+                self.swap_active_tunnel(&reason, idx, tunnel, new_ip).await;
+                if self.standby_target() > 0 {
+                    self.warm_refill_notify.notify_one();
+                }
+                Ok(true)
+            }
+            .await;
+
+            guard.finish(matches!(result, Ok(true))).await;
+            result
+        })
+    }
+
     fn dial_region(
         &self,
         region: &str,
@@ -1148,14 +1330,29 @@ impl EgressDialer for VpnManager {
                 bail!("no VPN profiles available for region {region}");
             }
             let all = discover_profiles(&profiles_dir, protocol);
-            let profiles = match profiles_for_region(&all, Some(&region)) {
+            let mut profiles = match profiles_for_region(&all, Some(&region)) {
                 Ok(p) => p,
                 Err(err) => return Err(err),
             };
-            if exclude_virtual && profiles.iter().all(|p| is_virtual_profile(p)) {
+            if exclude_virtual {
+                profiles.retain(|p| !is_virtual_profile(p));
+            }
+            if profiles.is_empty() {
                 bail!("no VPN profiles available for region {region}");
             }
-            let profile = profiles.first().cloned().unwrap();
+            if let Some(snapshot) = mgr.latency.read().await.as_ref() {
+                let latencies = &snapshot.profile_latencies;
+                profiles.sort_by(|a, b| {
+                    let la = latencies.get(profile_filename(a).as_str()).copied();
+                    let lb = latencies.get(profile_filename(b).as_str()).copied();
+                    match (la, lb) {
+                        (Some(da), Some(db)) => da.cmp(&db).then_with(|| a.cmp(b)),
+                        (Some(_), None) => std::cmp::Ordering::Less,
+                        (None, Some(_)) => std::cmp::Ordering::Greater,
+                        (None, None) => a.cmp(b),
+                    }
+                });
+            }
 
             // Reuse an existing live tunnel for this region, connecting lazily
             // on first use. Never wait on or mutate the global active tunnel.
@@ -1238,12 +1435,30 @@ impl EgressDialer for VpnManager {
                 active: true,
             };
 
-            let tunnel = match mgr.connect_profile(&profile).await {
-                Ok(t) => t,
-                Err(err) => {
-                    inflight_guard.finish().await;
-                    return Err(err);
+            let mut connected_tunnel = None;
+            let mut last_err = None;
+            for candidate in profiles.iter().take(MAX_CONNECT_ATTEMPTS) {
+                match mgr.connect_profile(candidate).await {
+                    Ok(t) => {
+                        connected_tunnel = Some(t);
+                        break;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            region = %region,
+                            profile = %candidate.display(),
+                            error = %err,
+                            "region VPN candidate failed; trying next candidate"
+                        );
+                        last_err = Some(err);
+                    }
                 }
+            }
+            let Some(tunnel) = connected_tunnel else {
+                inflight_guard.finish().await;
+                return Err(
+                    last_err.unwrap_or_else(|| anyhow::anyhow!("no reachable VPN profiles for region {region}"))
+                );
             };
             let netstack = {
                 let mut guard = mgr.region_tunnels.write().await;
@@ -1288,7 +1503,19 @@ impl EgressDialer for VpnManager {
             let local_ip = active.as_ref().map(|t| t.local_ip.to_string());
             drop(active);
 
-            let profiles_available = self.profiles.read().await.len();
+            let active_meta = profile.as_deref().map(|name| parse_profile_meta(Path::new(name)));
+            let profiles_list = self.profiles.read().await.clone();
+            let (profiles_available, available_regions) = {
+                let mut set = HashSet::new();
+                for p in &profiles_list {
+                    if let Some(code) = profile_region(p) {
+                        set.insert(code);
+                    }
+                }
+                let mut regions: Vec<String> = set.into_iter().collect();
+                regions.sort();
+                (profiles_list.len(), regions)
+            };
             let exit_ip = self.exit_ip.read().await.clone();
             let host_ip = self.host_ip.read().await.clone();
             let (last_rotate_at, is_rotating) = {
@@ -1302,9 +1529,12 @@ impl EgressDialer for VpnManager {
                 pool.iter()
                     .filter(|s| s.tunnel.is_alive())
                     .map(|s| {
+                        let meta = parse_profile_meta(Path::new(&s.tunnel.profile));
                         json!({
                             "profile": s.tunnel.profile,
                             "region": s.region,
+                            "location": meta.location,
+                            "transport": meta.transport,
                             "exit_ip": s.exit_ip,
                             "local_ip": s.tunnel.local_ip.to_string(),
                             "alive": true,
@@ -1314,7 +1544,7 @@ impl EgressDialer for VpnManager {
             };
             let active_regions_count = usize::from(healthy) + warm_standbys.len();
             let rotations: Vec<RotationRecord> = self.rotations.lock().await.iter().cloned().collect();
-            let (active_latency_ms, fastest_region, fastest_profile, latency_checked_at, region_latencies) = {
+            let (active_latency_ms, fastest_region, fastest_profile, latency_checked_at, region_latencies, regions) = {
                 let snap = self.latency.read().await;
                 match snap.as_ref() {
                     Some(s) => {
@@ -1322,15 +1552,24 @@ impl EgressDialer for VpnManager {
                             .as_deref()
                             .and_then(|name| s.profile_latencies.get(name).copied());
                         let fastest = s.region_latencies.iter().find(|r| r.reachable);
+                        let grouped = build_region_groups(&profiles_list, Some(&s.profile_latencies));
                         (
                             active_ms,
                             fastest.map(|r| r.region.clone()),
                             fastest.map(|r| r.profile.clone()),
                             Some(s.checked_at_unix),
                             s.region_latencies.clone(),
+                            grouped,
                         )
                     }
-                    None => (None, None, None, None, Vec::new()),
+                    None => (
+                        None,
+                        None,
+                        None,
+                        None,
+                        Vec::new(),
+                        build_region_groups(&profiles_list, None),
+                    ),
                 }
             };
 
@@ -1338,7 +1577,13 @@ impl EgressDialer for VpnManager {
                 "healthy": healthy,
                 "protocol": self.protocol(),
                 "profile": profile,
+                "active_region": active_meta.as_ref().and_then(|m| m.region.clone()),
+                "active_location": active_meta.as_ref().map(|m| m.location.clone()),
+                "active_transport": active_meta.as_ref().and_then(|m| m.transport),
                 "profiles_available": profiles_available,
+                "regions_available": available_regions.len(),
+                "available_regions": available_regions,
+                "regions": regions,
                 "allowed_regions": self.cfg.vpn_allowed_regions,
                 "blocked_regions": self.cfg.vpn_blocked_regions,
                 "exclude_virtual": self.cfg.vpn_exclude_virtual,
@@ -1462,6 +1707,158 @@ fn profile_filename(path: &Path) -> String {
     path.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_owned()
 }
 
+pub fn parse_profile_meta(path: &Path) -> ProfileMeta {
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("unknown");
+    let region = profile_region(path);
+    let trimmed = stem
+        .strip_prefix("NCVPN-")
+        .or_else(|| stem.strip_prefix("ncvpn-"))
+        .unwrap_or(stem);
+
+    let (without_transport, transport) = if let Some(rest) = trimmed.strip_suffix("-TCP") {
+        (rest, Some("TCP"))
+    } else if let Some(rest) = trimmed.strip_suffix("-UDP") {
+        (rest, Some("UDP"))
+    } else if let Some(rest) = trimmed.strip_suffix("-tcp") {
+        (rest, Some("TCP"))
+    } else if let Some(rest) = trimmed.strip_suffix("-udp") {
+        (rest, Some("UDP"))
+    } else {
+        (trimmed, None)
+    };
+
+    let after_region = if region.is_some() {
+        without_transport
+            .split_once(['-', '_', ' '])
+            .map(|(_, rest)| rest.trim())
+            .unwrap_or(without_transport)
+    } else {
+        without_transport.trim()
+    };
+
+    let is_virtual = after_region.to_ascii_lowercase().contains("virtual");
+    let cleaned = if let Some(base) = after_region.strip_suffix(" - Virtual") {
+        base.trim()
+    } else if let Some(base) = after_region.strip_suffix(" - virtual") {
+        base.trim()
+    } else {
+        after_region.trim()
+    };
+
+    let location = if cleaned.is_empty() {
+        if is_virtual { "Virtual" } else { stem }.to_owned()
+    } else {
+        cleaned.to_owned()
+    };
+
+    ProfileMeta {
+        region,
+        location,
+        transport,
+        is_virtual,
+    }
+}
+
+fn build_region_groups(profiles: &[PathBuf], latencies: Option<&HashMap<String, u64>>) -> Vec<RegionGroup> {
+    let mut by_region: HashMap<String, Vec<(String, ProfileMeta, Option<u64>)>> = HashMap::new();
+    for path in profiles {
+        let filename = profile_filename(path);
+        let meta = parse_profile_meta(path);
+        let region = meta.region.clone().unwrap_or_else(|| filename.clone());
+        let ms = latencies.and_then(|m| m.get(&filename).copied());
+        by_region.entry(region).or_default().push((filename, meta, ms));
+    }
+
+    let mut groups = Vec::with_capacity(by_region.len());
+    for (region, entries) in by_region {
+        let profile_count = entries.len();
+        let has_tcp = entries.iter().any(|(_, m, _)| m.transport == Some("TCP"));
+        let has_udp = entries.iter().any(|(_, m, _)| m.transport == Some("UDP"));
+        let all_virtual = entries.iter().all(|(_, m, _)| m.is_virtual);
+
+        let mut by_loc: HashMap<String, Vec<(String, ProfileMeta, Option<u64>)>> = HashMap::new();
+        for item in entries {
+            by_loc.entry(item.1.location.clone()).or_default().push(item);
+        }
+
+        let mut locations = Vec::with_capacity(by_loc.len());
+        for (location, mut loc_entries) in by_loc {
+            loc_entries.sort_by(|(na, _, la), (nb, _, lb)| match (la, lb) {
+                (Some(da), Some(db)) => da.cmp(db).then_with(|| na.cmp(nb)),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => na.cmp(nb),
+            });
+
+            let is_virtual = loc_entries.iter().all(|(_, m, _)| m.is_virtual);
+            let best = &loc_entries[0];
+            let mut tcp_profile = None;
+            let mut tcp_latency_ms = None;
+            let mut udp_profile = None;
+            let mut udp_latency_ms = None;
+            for (name, meta, ms) in &loc_entries {
+                match meta.transport {
+                    Some("TCP") if tcp_profile.is_none() => {
+                        tcp_profile = Some(name.clone());
+                        tcp_latency_ms = *ms;
+                    }
+                    Some("UDP") if udp_profile.is_none() => {
+                        udp_profile = Some(name.clone());
+                        udp_latency_ms = *ms;
+                    }
+                    _ => {}
+                }
+            }
+
+            locations.push(RegionSubLocation {
+                location,
+                is_virtual,
+                best_profile: best.0.clone(),
+                best_transport: best.1.transport,
+                latency_ms: best.2,
+                reachable: best.2.is_some(),
+                tcp_profile,
+                tcp_latency_ms,
+                udp_profile,
+                udp_latency_ms,
+            });
+        }
+
+        locations.sort_by(|a, b| match (a.latency_ms, b.latency_ms) {
+            (Some(da), Some(db)) => da.cmp(&db).then_with(|| a.location.cmp(&b.location)),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => a.location.cmp(&b.location),
+        });
+
+        let best_loc = &locations[0];
+        let sub_count = locations.len();
+        groups.push(RegionGroup {
+            region,
+            best_profile: best_loc.best_profile.clone(),
+            best_location: best_loc.location.clone(),
+            best_transport: best_loc.best_transport,
+            latency_ms: best_loc.latency_ms,
+            reachable: best_loc.reachable,
+            sub_count,
+            profile_count,
+            has_tcp,
+            has_udp,
+            all_virtual,
+            locations,
+        });
+    }
+
+    groups.sort_by(|a, b| match (a.latency_ms, b.latency_ms) {
+        (Some(da), Some(db)) => da.cmp(&db).then_with(|| a.region.cmp(&b.region)),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => a.region.cmp(&b.region),
+    });
+
+    groups
+}
+
 /// Sort probed profiles by lowest RTT first (unreachable last), return the
 /// sorted list, per-profile latency map, and per-region best-latency summary.
 fn rank_profiles(
@@ -1512,7 +1909,7 @@ fn should_switch_to_faster(current_ms: Option<u64>, best_ms: u64) -> bool {
 
 /// Select up to `needed` standby candidates starting at `start_idx` (wrapping).
 /// Pass 1 prefers distinct regions not in `used_regions`; pass 2 falls back to
-/// any unused profile when fewer than `needed` distinct regions are available.
+/// distinct `(region, location)` sub-locations; pass 3 uses any remaining unused profile.
 fn select_warm_candidates(
     profiles: &[PathBuf],
     used_profiles: &HashSet<String>,
@@ -1528,6 +1925,7 @@ fn select_warm_candidates(
     let mut picked = Vec::with_capacity(needed);
     let mut picked_indices = HashSet::new();
     let mut picked_regions = used_regions.clone();
+    let mut picked_locations: HashSet<(String, String)> = HashSet::new();
 
     for offset in 0..len {
         let idx = (start + offset) % len;
@@ -1536,9 +1934,32 @@ fn select_warm_candidates(
         if used_profiles.contains(&name) {
             continue;
         }
-        if let Some(region) = profile_region(path)
-            && picked_regions.insert(region)
+        let meta = parse_profile_meta(path);
+        if let Some(region) = meta.region.clone()
+            && picked_regions.insert(region.clone())
         {
+            picked_locations.insert((region, meta.location));
+            picked.push((idx, path.clone()));
+            picked_indices.insert(idx);
+        }
+    }
+
+    for offset in 0..len {
+        if picked.len() >= needed {
+            break;
+        }
+        let idx = (start + offset) % len;
+        if picked_indices.contains(&idx) {
+            continue;
+        }
+        let path = &profiles[idx];
+        let name = profile_filename(path);
+        if used_profiles.contains(&name) {
+            continue;
+        }
+        let meta = parse_profile_meta(path);
+        let key = (meta.region.unwrap_or_default(), meta.location);
+        if picked_locations.insert(key) {
             picked.push((idx, path.clone()));
             picked_indices.insert(idx);
         }
@@ -1565,6 +1986,10 @@ fn select_warm_candidates(
 }
 
 /// Compute candidate profile indices for connection or rotation.
+/// When rotating (`prefer_fastest == false`), prefers:
+/// 1) distinct regions different from current,
+/// 2) distinct sub-locations within current region,
+/// 3) remaining profiles (e.g. alternate TCP/UDP transport).
 fn candidate_order(profiles: &[PathBuf], current_profile: Option<&str>, prefer_fastest: bool) -> Vec<usize> {
     let len = profiles.len();
     if len == 0 {
@@ -1582,10 +2007,50 @@ fn candidate_order(profiles: &[PathBuf], current_profile: Option<&str>, prefer_f
     else {
         return (0..len).collect();
     };
+
+    let current_meta = parse_profile_meta(&profiles[pos]);
     let mut order = Vec::with_capacity(len - 1);
-    for offset in 1..len {
-        order.push((pos + offset) % len);
+    let mut used_indices = HashSet::with_capacity(len);
+    used_indices.insert(pos);
+    let mut seen_regions = HashSet::new();
+    if let Some(ref r) = current_meta.region {
+        seen_regions.insert(r.clone());
     }
+    let mut seen_locations = HashSet::new();
+    seen_locations.insert((current_meta.region.clone().unwrap_or_default(), current_meta.location));
+
+    for offset in 1..len {
+        let idx = (pos + offset) % len;
+        let meta = parse_profile_meta(&profiles[idx]);
+        if let Some(ref r) = meta.region
+            && seen_regions.insert(r.clone())
+        {
+            order.push(idx);
+            used_indices.insert(idx);
+            seen_locations.insert((r.clone(), meta.location));
+        }
+    }
+
+    for offset in 1..len {
+        let idx = (pos + offset) % len;
+        if used_indices.contains(&idx) {
+            continue;
+        }
+        let meta = parse_profile_meta(&profiles[idx]);
+        let key = (meta.region.unwrap_or_default(), meta.location);
+        if seen_locations.insert(key) {
+            order.push(idx);
+            used_indices.insert(idx);
+        }
+    }
+
+    for offset in 1..len {
+        let idx = (pos + offset) % len;
+        if used_indices.insert(idx) {
+            order.push(idx);
+        }
+    }
+
     order
 }
 
@@ -2272,5 +2737,173 @@ mod tests {
         assert_eq!(standbys.len(), 2);
         assert_eq!(standbys[0].get("region").and_then(Value::as_str), Some("JP"));
         assert_eq!(standbys[1].get("region").and_then(Value::as_str), Some("HK"));
+    }
+
+    #[test]
+    fn bundled_profiles_cover_all_regions_tcp_and_udp_and_parse_cleanly() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("config/profiles");
+        let profiles = discover_profiles(&dir, VpnProtocol::OpenVpn);
+        assert_eq!(
+            profiles.len(),
+            302,
+            "expected 302 bundled OpenVPN profiles (151 TCP + 151 UDP)"
+        );
+
+        let mut tcp_count = 0usize;
+        let mut udp_count = 0usize;
+        let mut regions = HashSet::new();
+
+        for path in &profiles {
+            let name = profile_filename(path);
+            let region = profile_region(path).unwrap_or_else(|| panic!("missing region code for {name}"));
+            regions.insert(region);
+
+            let parsed = OvpnProfile::from_file(path).unwrap_or_else(|e| panic!("failed to parse {name}: {e}"));
+            assert!(!parsed.remotes.is_empty(), "empty remotes in {name}");
+            assert!(!parsed.ca_pem.is_empty(), "empty CA PEM in {name}");
+
+            if name.ends_with("-TCP.ovpn") {
+                assert_eq!(
+                    parsed.proto,
+                    crate::proxy::vpn::openvpn::config::OvpnProto::Tcp,
+                    "{name}"
+                );
+                tcp_count += 1;
+            } else if name.ends_with("-UDP.ovpn") {
+                assert_eq!(
+                    parsed.proto,
+                    crate::proxy::vpn::openvpn::config::OvpnProto::Udp,
+                    "{name}"
+                );
+                udp_count += 1;
+            } else {
+                panic!("unexpected bundled profile filename: {name}");
+            }
+        }
+
+        assert_eq!(tcp_count, 151);
+        assert_eq!(udp_count, 151);
+        assert_eq!(regions.len(), 112);
+    }
+
+    #[tokio::test]
+    async fn dial_region_excludes_virtual_when_region_has_both_virtual_and_physical() {
+        let dir = unit_region_dir("exclude-virtual-mixed");
+        let mut cfg = unit_cfg(dir.clone());
+        cfg.vpn_exclude_virtual = true;
+        // Belfast (Virtual) sorts alphabetically before London (physical).
+        std::fs::write(dir.join("NCVPN-UK-Belfast - Virtual-UDP.conf"), "invalid virtual\n").unwrap();
+        std::fs::write(dir.join("NCVPN-UK-London-UDP.conf"), "invalid physical\n").unwrap();
+        let mgr = VpnManager::new(Arc::new(cfg));
+        let target: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let err = dial_region_err(&mgr, "UK", target).await;
+        assert!(
+            err.to_string().contains("WireGuard profile missing"),
+            "expected physical profile to be attempted, got {err}"
+        );
+    }
+
+    #[test]
+    fn parse_profile_meta_extracts_region_location_transport_and_virtual() {
+        let sg = parse_profile_meta(Path::new("NCVPN-SG-Singapore-TCP.ovpn"));
+        assert_eq!(sg.region.as_deref(), Some("SG"));
+        assert_eq!(sg.location, "Singapore");
+        assert_eq!(sg.transport, Some("TCP"));
+        assert!(!sg.is_virtual);
+
+        let stl = parse_profile_meta(Path::new("NCVPN-US-St. Louis - Virtual-UDP.ovpn"));
+        assert_eq!(stl.region.as_deref(), Some("US"));
+        assert_eq!(stl.location, "St. Louis");
+        assert_eq!(stl.transport, Some("UDP"));
+        assert!(stl.is_virtual);
+
+        let india = parse_profile_meta(Path::new("NCVPN-IN-Virtual-TCP.ovpn"));
+        assert_eq!(india.region.as_deref(), Some("IN"));
+        assert_eq!(india.location, "Virtual");
+        assert_eq!(india.transport, Some("TCP"));
+        assert!(india.is_virtual);
+    }
+
+    #[test]
+    fn build_region_groups_groups_sub_locations_and_tcp_udp_cleanly() {
+        let profiles = vec![
+            PathBuf::from("NCVPN-US-New York-TCP.ovpn"),
+            PathBuf::from("NCVPN-US-New York-UDP.ovpn"),
+            PathBuf::from("NCVPN-US-St. Louis - Virtual-TCP.ovpn"),
+            PathBuf::from("NCVPN-SG-Singapore-TCP.ovpn"),
+            PathBuf::from("NCVPN-SG-Singapore-UDP.ovpn"),
+        ];
+        let mut lat = HashMap::new();
+        lat.insert("NCVPN-SG-Singapore-UDP.ovpn".to_owned(), 18);
+        lat.insert("NCVPN-SG-Singapore-TCP.ovpn".to_owned(), 25);
+        lat.insert("NCVPN-US-New York-TCP.ovpn".to_owned(), 190);
+        lat.insert("NCVPN-US-New York-UDP.ovpn".to_owned(), 180);
+
+        let groups = build_region_groups(&profiles, Some(&lat));
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].region, "SG");
+        assert_eq!(groups[0].sub_count, 1);
+        assert_eq!(groups[0].profile_count, 2);
+        assert_eq!(groups[0].best_location, "Singapore");
+        assert_eq!(groups[0].best_transport, Some("UDP"));
+        assert_eq!(groups[0].latency_ms, Some(18));
+        assert!(groups[0].has_tcp && groups[0].has_udp);
+
+        assert_eq!(groups[1].region, "US");
+        assert_eq!(groups[1].sub_count, 2);
+        assert_eq!(groups[1].profile_count, 3);
+        assert_eq!(groups[1].best_location, "New York");
+        assert_eq!(groups[1].best_transport, Some("UDP"));
+        assert_eq!(groups[1].locations[0].tcp_latency_ms, Some(190));
+        assert_eq!(groups[1].locations[0].udp_latency_ms, Some(180));
+        assert!(groups[1].locations[1].is_virtual);
+        assert!(!groups[1].locations[1].reachable);
+    }
+
+    #[test]
+    fn candidate_order_prefers_distinct_regions_then_distinct_sub_locations() {
+        let profiles = vec![
+            PathBuf::from("NCVPN-US-Atlanta-TCP.ovpn"),
+            PathBuf::from("NCVPN-US-Atlanta-UDP.ovpn"),
+            PathBuf::from("NCVPN-US-Dallas-TCP.ovpn"),
+            PathBuf::from("NCVPN-SG-Singapore-TCP.ovpn"),
+            PathBuf::from("NCVPN-JP-Tokyo-TCP.ovpn"),
+        ];
+        // From US-Atlanta-TCP: distinct regions SG (3), JP (4) first, then US-Dallas (2), then US-Atlanta-UDP (1).
+        assert_eq!(
+            candidate_order(&profiles, Some("NCVPN-US-Atlanta-TCP.ovpn"), false),
+            vec![3, 4, 2, 1]
+        );
+    }
+
+    #[tokio::test]
+    async fn switch_profile_promotes_matching_warm_standby_instantly() {
+        let dir = unit_region_dir("switch-warm");
+        std::fs::write(dir.join("NCVPN-SG-Singapore-TCP.conf"), "").unwrap();
+        std::fs::write(dir.join("NCVPN-US-Dallas-UDP.conf"), "").unwrap();
+        let mgr = VpnManager::new(Arc::new(unit_cfg(dir)));
+        let (sg, _sg_tx, _sg_rx) = seeded_tunnel("NCVPN-SG-Singapore-TCP.conf");
+        let sg_alive = Arc::clone(&sg.alive);
+        *mgr.active.write().await = Some(sg);
+
+        let (us, _us_tx, _us_rx) = seeded_tunnel("NCVPN-US-Dallas-UDP.conf");
+        mgr.standby_tunnels.lock().await.push_back(WarmTunnel {
+            profile_index: 1,
+            region: Some("US".into()),
+            tunnel: us,
+            exit_ip: Some("198.51.100.77".into()),
+        });
+
+        let switched = mgr
+            .switch_profile("NCVPN-US-Dallas-UDP.conf", "panel_switch")
+            .await
+            .unwrap();
+        assert!(switched);
+        assert!(!sg_alive.load(Ordering::Relaxed));
+        assert_eq!(
+            mgr.active.read().await.as_ref().map(|t| t.profile.as_str()),
+            Some("NCVPN-US-Dallas-UDP.conf")
+        );
+        assert_eq!(mgr.exit_ip.read().await.as_deref(), Some("198.51.100.77"));
     }
 }

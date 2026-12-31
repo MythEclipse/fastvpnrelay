@@ -9,7 +9,9 @@ interface RelayTopologyCardProps {
 
 export function RelayTopologyCard({ totals, watchdog }: RelayTopologyCardProps) {
     const exitIp = (watchdog?.exit_ip as string | undefined) || (watchdog?.ip as string | undefined);
-    const country = watchdog?.country as string | undefined;
+    const regionLabel = watchdog?.active_region || (watchdog?.country as string | undefined);
+    const locationLabel = watchdog?.active_location;
+    const standbyCount = watchdog?.warm_standbys?.length ?? 0;
     const isBusy = totals.activeConnections > 0;
 
     return (
@@ -68,7 +70,9 @@ export function RelayTopologyCard({ totals, watchdog }: RelayTopologyCardProps) 
                     <div className="min-w-0">
                         <p className="truncate text-xs font-semibold text-text-main">Native Rust VPN Exit</p>
                         <p className="truncate font-mono text-[11px] text-text-muted">
-                            {exitIp ? `${exitIp}${country ? ` (${country})` : ''}` : 'Pure Rust Tunnel'}
+                            {exitIp
+                                ? `${exitIp}${regionLabel ? ` · ${regionLabel}` : ''}${locationLabel ? ` ${locationLabel}` : ''}${standbyCount > 0 ? ` (+${standbyCount})` : ''}`
+                                : 'Pure Rust Tunnel'}
                         </p>
                     </div>
                 </div>

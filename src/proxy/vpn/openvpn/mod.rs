@@ -31,22 +31,22 @@ const MAX_OVPN_PACKET: usize = 4096;
 pub struct OpenVpnTunnel;
 
 impl OpenVpnTunnel {
-    /// Measure the minimum protocol-native RTT across up to the first 3 remotes in `profile`.
+    /// Measure the protocol-native RTT across up to the first 2 remotes in `profile`,
+    /// bounded by `timeout` total and returning on the first reachable remote.
     pub async fn probe_rtt(profile: &OvpnProfile, timeout: Duration) -> Result<Duration> {
-        let mut best: Option<Duration> = None;
+        let deadline = Instant::now() + timeout;
         let mut last_err = None;
-        for remote in profile.remotes.iter().take(3) {
-            match Self::probe_remote_rtt(profile, remote, timeout).await {
-                Ok(rtt) => {
-                    best = Some(match best {
-                        Some(prev) => prev.min(rtt),
-                        None => rtt,
-                    });
-                }
+        for remote in profile.remotes.iter().take(2) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match Self::probe_remote_rtt(profile, remote, remaining).await {
+                Ok(rtt) => return Ok(rtt),
                 Err(err) => last_err = Some(err),
             }
         }
-        best.ok_or_else(|| last_err.unwrap_or_else(|| anyhow::anyhow!("no reachable remotes in {}", profile.name)))
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("no reachable remotes in {}", profile.name)))
     }
 
     async fn probe_remote_rtt(
@@ -126,10 +126,22 @@ impl OpenVpnTunnel {
         mtu_override: Option<usize>,
         timeout: Duration,
     ) -> Result<ActiveTunnel> {
+        let deadline = Instant::now() + timeout;
+        let candidates: Vec<_> = profile.remotes.iter().take(3).collect();
+        let last_idx = candidates.len().saturating_sub(1);
         let mut last_err = None;
-        for remote in &profile.remotes {
+        for (i, remote) in candidates.into_iter().enumerate() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let per_remote_timeout = if i == last_idx {
+                remaining
+            } else {
+                remaining.min(Duration::from_secs(10))
+            };
             match tokio::time::timeout(
-                timeout,
+                per_remote_timeout,
                 Self::connect_remote(profile, remote, credentials, mtu_override),
             )
             .await

@@ -39,6 +39,11 @@ fi
 if [[ ! -f "$CONF/config.toml" && -f "$ARTIFACT_DIR/fastvpnrelay.toml" ]]; then
     install -m 0644 "$ARTIFACT_DIR/fastvpnrelay.toml" "$CONF/config.toml"
 fi
+if [[ -d "$ARTIFACT_DIR/profiles" ]]; then
+    mkdir -p "$CONF/profiles"
+    cp -f "$ARTIFACT_DIR/profiles/"*.ovpn "$CONF/profiles/"
+    chmod 0644 "$CONF/profiles/"*.ovpn
+fi
 
 if [[ ! -f "$ENV_FILE" ]]; then
     umask 077
