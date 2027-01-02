@@ -110,18 +110,19 @@ jobs:
 
             - uses: Swatinem/rust-cache@v2
               with:
-                  key: release-${{ matrix.arch }}-musl
+                  key: release-${{ matrix.arch }}-musl-v2
                   cache-on-failure: true
 
             - name: Install Zig and cargo-zigbuild for musl cross-compilation
               run: |
                   set -euo pipefail
                   # cargo-zigbuild wraps cargo and uses Zig as the C/C++ compiler,
-                  # handling target triple translation and cmake integration for
-                  # C/C++ dependencies (btls-sys, aws-lc-sys).
-                  # musl-tools provides the /usr/bin/x86_64-linux-musl-gcc symlink
-                  # that cargo-zigbuild's cmake toolchain references for ASM files.
-                  sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
+                  # and ships a cmake toolchain file that translates the Rust
+                  # target triple. cmake additionally needs an ASM compiler: it
+                  # derives the name from the target triple and probes PATH for
+                  # <triple>-gcc. Do NOT install musl-tools for that: its
+                  # <triple>-gcc is a glibc gcc that rejects
+                  # --target=<rust-triple>. Write our own wrappers instead.
                   # Pick the Zig build matching the runner architecture
                   # (amd64 runner -> x86_64-linux, arm64 runner -> aarch64-linux).
                   case "$(uname -m)" in
@@ -133,6 +134,21 @@ jobs:
                     | tar -xJ -C /tmp
                   sudo ln -sf "/tmp/zig-${zig_arch}-linux-0.14.1/zig" /usr/local/bin/zig
                   zig version
+                  for triple in x86_64-linux-musl aarch64-linux-musl; do
+                    printf '%s\n' \
+                      '#!/bin/bash' \
+                      'args=()' \
+                      'while [ "$#" -gt 0 ]; do' \
+                      '  case "$1" in' \
+                      '    --target=*) shift ;;' \
+                      '    --target) shift 2 ;;' \
+                      '    *) args+=("$1"); shift ;;' \
+                      '  esac' \
+                      'done' \
+                      "exec /usr/local/bin/zig cc -target $triple \"\${args[@]}\"" \
+                      | sudo tee "/usr/bin/${triple}-gcc" >/dev/null
+                    sudo chmod +x "/usr/bin/${triple}-gcc"
+                  done
                   cargo install cargo-zigbuild --locked
                   cargo zigbuild --help | head -1
 
