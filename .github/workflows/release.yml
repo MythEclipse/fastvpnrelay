@@ -133,6 +133,7 @@ jobs:
                       # format) and execs zig with the correct -target flag.
                       printf '%s\n' \
                         '#!/bin/bash' \
+                        'echo "WRAPPER: $0 $*" >> /tmp/wrapper-debug.log' \
                         'args=()' \
                         'while [ "$#" -gt 0 ]; do' \
                         '  case "$1" in' \
@@ -159,6 +160,12 @@ jobs:
 
             - name: Build static release binary
               run: cargo build --release --locked --target '${{ matrix.target }}' --bin fastvpnrelay
+
+            - name: Dump wrapper debug log
+              if: always()
+              run: |
+                  echo "=== Wrapper debug log ==="
+                  cat /tmp/wrapper-debug.log 2>/dev/null | head -50 || echo "(no log)"
 
             - name: Package release archive
               env:
