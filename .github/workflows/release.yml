@@ -113,12 +113,16 @@ jobs:
                   key: release-${{ matrix.arch }}-musl
                   cache-on-failure: true
 
-            - name: Install cargo-zigbuild for musl cross-compilation
+            - name: Install Zig and cargo-zigbuild for musl cross-compilation
               run: |
                   set -euo pipefail
-                  # cargo-zigbuild bundles Zig and handles CC/CXX env vars,
-                  # target triple translation, and cmake integration for
+                  # cargo-zigbuild wraps cargo and uses Zig as the C/C++ compiler,
+                  # handling target triple translation and cmake integration for
                   # C/C++ dependencies (btls-sys, aws-lc-sys).
+                  curl -fsSL https://ziglang.org/download/0.14.1/zig-x86_64-linux-0.14.1.tar.xz \
+                    | tar -xJ -C /tmp
+                  sudo ln -sf /tmp/zig-x86_64-linux-0.14.1/zig /usr/local/bin/zig
+                  zig version
                   cargo install cargo-zigbuild --locked
                   cargo zigbuild --help | head -1
 
