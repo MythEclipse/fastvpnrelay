@@ -142,6 +142,7 @@ jobs:
                         '    *) args+=("$1"); shift ;;' \
                         '  esac' \
                         'done' \
+                        'echo "FILTERED: ${args[*]}" >> /tmp/wrapper-debug.log' \
                         "exec /usr/local/bin/zig $lang -target $triple "\${args[@]}"" \
                         | sudo tee "/usr/local/bin/${triple}-${suffix}" >/dev/null
                       sudo chmod +x "/usr/local/bin/${triple}-${suffix}"
