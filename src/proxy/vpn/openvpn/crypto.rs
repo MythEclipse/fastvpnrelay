@@ -542,12 +542,9 @@ mod tests {
     use super::*;
 
     fn test_pair(kind: CipherKind, digest: AuthDigest) -> (DataChannelCipher, DataChannelCipher) {
-        let mut keys = [0u8; 256];
-        for (i, b) in keys.iter_mut().enumerate() {
-            *b = i as u8;
-        }
+        let keys: [u8; 256] = rand::random();
         // Swap client/server halves for the peer cipher so encrypt -> decrypt matches.
-        let mut peer_keys = [0u8; 256];
+        let mut peer_keys = keys;
         peer_keys[0..128].copy_from_slice(&keys[128..256]);
         peer_keys[128..256].copy_from_slice(&keys[0..128]);
         (
@@ -558,9 +555,9 @@ mod tests {
 
     #[test]
     fn openvpn_prf_is_deterministic_and_non_zero() {
-        let pre = [0x11u8; 48];
-        let r1 = [0x22u8; 32];
-        let r2 = [0x33u8; 32];
+        let pre: [u8; 48] = rand::random();
+        let r1: [u8; 32] = rand::random();
+        let r2: [u8; 32] = rand::random();
         let m = derive_master_secret(&pre, &r1, &r2);
         assert_eq!(m, derive_master_secret(&pre, &r1, &r2));
         assert!(m.iter().any(|&b| b != 0));
@@ -597,7 +594,7 @@ mod tests {
 
     #[test]
     fn tls_auth_sign_and_verify() {
-        let key: [u8; 256] = std::array::from_fn(|i| (i as u8).wrapping_mul(5) ^ 0x5a);
+        let key: [u8; 256] = rand::random();
         let client = TlsAuthState::new(&key, AuthDigest::Sha256, Some(1));
         let server = TlsAuthState::new(&key, AuthDigest::Sha256, Some(0));
         let tag = client.sign(&[0x38, 1, 2, 3, 4, 5, 6, 7, 8], b"payload");
@@ -606,12 +603,9 @@ mod tests {
 
     #[test]
     fn tls_crypt_wrap_and_unwrap() {
-        let mut key = [0u8; 256];
-        for (i, b) in key.iter_mut().enumerate() {
-            *b = (i as u8).wrapping_mul(3);
-        }
+        let key: [u8; 256] = rand::random();
         let client = TlsCryptState::new(&key);
-        let mut server_key = [0u8; 256];
+        let mut server_key = key;
         server_key[0..128].copy_from_slice(&key[128..256]);
         server_key[128..256].copy_from_slice(&key[0..128]);
         let server = TlsCryptState::new(&server_key);
