@@ -47,17 +47,40 @@ jobs:
                   key: deploy-amd64-musl
                   cache-on-failure: true
 
-            - name: Install musl C/C++ cross toolchain (musl.cc)
+            - name: Install musl C/C++ cross toolchain (zig)
               run: |
                   set -euo pipefail
                   # BoringSSL (btls-sys) and aws-lc-sys compile C/C++ for musl.
-                  # musl.cc provides full GCC cross-toolchains (C + C++) that
-                  # understand the --target flag natively, unlike zig.
-                  curl -fsSL https://musl.cc/x86_64-linux-musl-cross.tgz \
-                    | tar -xz -C /tmp
-                  sudo ln -sf /tmp/x86_64-linux-musl-cross/bin/x86_64-linux-musl-gcc /usr/local/bin/x86_64-linux-musl-gcc
-                  sudo ln -sf /tmp/x86_64-linux-musl-cross/bin/x86_64-linux-musl-g++ /usr/local/bin/x86_64-linux-musl-g++
-                  x86_64-linux-musl-gcc --version | head -1
+                  # Zig ships musl + libc++ in one binary and cross-compiles
+                  # both to static binaries for amd64 and arm64.
+                  curl -fsSL https://ziglang.org/download/0.14.1/zig-x86_64-linux-0.14.1.tar.xz \
+                    | tar -xJ -C /tmp
+                  sudo ln -sf /tmp/zig-x86_64-linux-0.14.1/zig /usr/local/bin/zig
+                  for triple in x86_64-linux-musl aarch64-linux-musl; do
+                    for lang in cc c++; do
+                      case "$lang" in cc) suffix=gcc ;; c++) suffix=g++ ;; esac
+                      # Write a wrapper that strips cc-rs --target flags (Rust triple
+                      # format) and execs zig with the correct -target flag.
+                      printf '%s\n' \
+                        '#!/bin/bash' \
+                        'args=()' \
+                        'while [ "$#" -gt 0 ]; do' \
+                        '  case "$1" in' \
+                        '    --target=*) shift ;;' \
+                        '    --target) shift 2 ;;' \
+                        '    *) args+=("$1"); shift ;;' \
+                        '  esac' \
+                        'done' \
+                        "exec /usr/local/bin/zig $lang -target $triple "\${args[@]}"" \
+                        | sudo tee "/usr/local/bin/${triple}-${suffix}" >/dev/null
+                      sudo chmod +x "/usr/local/bin/${triple}-${suffix}"
+                    done
+                  done
+                  zig version
+                  # Smoke-test: compile a trivial C file to verify the toolchain works
+                  echo 'int main(){return 0;}' > /tmp/smoke.c
+                  x86_64-linux-musl-gcc --target=x86_64-unknown-linux-musl -static -o /tmp/smoke /tmp/smoke.c
+                  file /tmp/smoke | grep -q 'static-pie\|statically linked' && echo "smoke test OK"
 
             - name: Build static release binary
               run: cargo build --release --locked --target x86_64-unknown-linux-musl --bin fastvpnrelay
