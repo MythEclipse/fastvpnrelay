@@ -16,6 +16,8 @@ env:
     CARGO_TERM_COLOR: always
     CARGO_INCREMENTAL: 0
     CARGO_BUILD_BUILD_DIR: '{workspace-root}/target'
+    CC_x86_64_unknown_linux_musl: /usr/local/bin/x86_64-linux-musl-gcc
+    CXX_x86_64_unknown_linux_musl: /usr/local/bin/x86_64-linux-musl-g++
 
 jobs:
     build:
@@ -45,22 +47,23 @@ jobs:
                   key: deploy-amd64-musl
                   cache-on-failure: true
 
-            - name: Install musl build tools
+            - name: Install musl C/C++ cross toolchain (zig)
               run: |
-                  sudo apt-get update
-                  sudo apt-get install -y --no-install-recommends musl-tools cmake clang libclang-dev
-                  # btls-sys (BoringSSL via boringtun) cross-compiles C++ through cmake,
-                  # which looks for <triple>-g++. musl-tools ships musl-gcc but no musl-g++;
-                  # create a clang++ wrapper targeting the musl sysroot.
+                  set -euo pipefail
+                  # BoringSSL via btls-sys/boringtun is C++, so plain musl-gcc is not
+                  # enough. Zig ships musl + libc++ in one binary and cross-compiles
+                  # both C and C++ to static musl binaries for amd64 and arm64.
+                  curl -fsSL https://ziglang.org/download/0.14.1/zig-x86_64-linux-0.14.1.tar.xz \
+                    | tar -xJ -C /tmp
+                  sudo ln -sf /tmp/zig-x86_64-linux-0.14.1/zig /usr/local/bin/zig
                   for triple in x86_64-linux-musl aarch64-linux-musl; do
-                    case "$triple" in
-                      x86_64-linux-musl)  sysroot=/usr/lib/musl ;;
-                      aarch64-linux-musl) sysroot=/usr/lib/aarch64-linux-musl ;;
-                    esac
-                    printf '#!/bin/sh\nexec clang++ --sysroot=%s --target=%s "$@"\n' "$sysroot" "$triple" \
-                      | sudo tee "/usr/bin/${triple}-g++" >/dev/null
-                    sudo chmod +x "/usr/bin/${triple}-g++"
+                    printf '#!/bin/sh\nexec /usr/local/bin/zig cc -target %s "$@"\n' "$triple" \
+                      | sudo tee "/usr/local/bin/${triple}-gcc" >/dev/null
+                    printf '#!/bin/sh\nexec /usr/local/bin/zig c++ -target %s "$@"\n' "$triple" \
+                      | sudo tee "/usr/local/bin/${triple}-g++" >/dev/null
+                    sudo chmod +x "/usr/local/bin/${triple}-gcc" "/usr/local/bin/${triple}-g++"
                   done
+                  zig version
 
             - name: Build static release binary
               run: cargo build --release --locked --target x86_64-unknown-linux-musl --bin fastvpnrelay
