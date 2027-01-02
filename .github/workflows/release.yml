@@ -116,7 +116,18 @@ jobs:
             - name: Install musl build tools
               run: |
                   sudo apt-get update
-                  sudo apt-get install -y --no-install-recommends musl-tools cmake
+                  sudo apt-get install -y --no-install-recommends musl-tools cmake clang libclang-dev
+                  # btls-sys (BoringSSL via boringtun) cross-compiles C++ through cmake,
+                  # which looks for <triple>-g++. musl-tools ships musl-gcc/musl-clang
+                  # but no musl-g++; provide a clang-based wrapper for the target triple.
+                  for triple in x86_64-linux-musl aarch64-linux-musl; do
+                    sudo ln -sf "$(command -v musl-clang)" "/usr/bin/${triple}-gcc"
+                    sudo tee "/usr/bin/${triple}-g++" >/dev/null <<'WRAP'
+                  #!/bin/sh
+                  exec musl-clang -x c++ "$@"
+                  WRAP
+                    sudo chmod +x "/usr/bin/${triple}-g++"
+                  done
 
             - uses: actions/download-artifact@v4
               with:
