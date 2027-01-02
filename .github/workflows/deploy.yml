@@ -51,6 +51,9 @@ jobs:
                   # cargo-zigbuild wraps cargo and uses Zig as the C/C++ compiler,
                   # handling target triple translation and cmake integration for
                   # C/C++ dependencies (btls-sys, aws-lc-sys).
+                  # musl-tools provides the /usr/bin/x86_64-linux-musl-gcc symlink
+                  # that cargo-zigbuild's cmake toolchain references for ASM files.
+                  sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
                   curl -fsSL https://ziglang.org/download/0.14.1/zig-x86_64-linux-0.14.1.tar.xz \
                     | tar -xJ -C /tmp
                   sudo ln -sf /tmp/zig-x86_64-linux-0.14.1/zig /usr/local/bin/zig
