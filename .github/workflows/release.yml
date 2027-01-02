@@ -120,18 +120,31 @@ jobs:
             - name: Install musl C/C++ cross toolchain (zig)
               run: |
                   set -euo pipefail
-                  # BoringSSL via btls-sys/boringtun is C++, so plain musl-gcc is not
-                  # enough. Zig ships musl + libc++ in one binary and cross-compiles
-                  # both C and C++ to static musl binaries for amd64 and arm64.
+                  # BoringSSL (btls-sys) and aws-lc-sys compile C/C++ for musl.
+                  # Zig ships musl + libc++ in one binary and cross-compiles
+                  # both to static binaries for amd64 and arm64.
                   curl -fsSL https://ziglang.org/download/0.14.1/zig-x86_64-linux-0.14.1.tar.xz \
                     | tar -xJ -C /tmp
                   sudo ln -sf /tmp/zig-x86_64-linux-0.14.1/zig /usr/local/bin/zig
                   for triple in x86_64-linux-musl aarch64-linux-musl; do
-                    printf '#!/bin/sh\nexec /usr/local/bin/zig cc -target %s "$@"\n' "$triple" \
-                      | sudo tee "/usr/local/bin/${triple}-gcc" >/dev/null
-                    printf '#!/bin/sh\nexec /usr/local/bin/zig c++ -target %s "$@"\n' "$triple" \
-                      | sudo tee "/usr/local/bin/${triple}-g++" >/dev/null
-                    sudo chmod +x "/usr/local/bin/${triple}-gcc" "/usr/local/bin/${triple}-g++"
+                    for lang in cc c++; do
+                      case "$lang" in cc) suffix=gcc ;; c++) suffix=g++ ;; esac
+                      # cc-rs passes Rust-style --target=x86_64-unknown-linux-musl;
+                      # Zig expects -target x86_64-linux-musl (without "unknown").
+                      cat <<EOF | sudo tee "/usr/local/bin/${triple}-${suffix}" >/dev/null
+                  #!/bin/bash
+                  args=()
+                  while [ "\$#" -gt 0 ]; do
+                    case "\$1" in
+                      --target=*) shift ;;
+                      --target) shift 2 ;;
+                      *) args+=("\$1"); shift ;;
+                    esac
+                  done
+                  exec /usr/local/bin/zig $lang -target $triple "\${args[@]}"
+                  EOF
+                      sudo chmod +x "/usr/local/bin/${triple}-${suffix}"
+                    done
                   done
                   zig version
 
