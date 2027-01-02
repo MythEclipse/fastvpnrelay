@@ -1,0 +1,236 @@
+name: Release
+
+on:
+    push:
+        tags: ['v*']
+    workflow_dispatch:
+        inputs:
+            release_tag:
+                description: Existing vX.Y.Z tag to publish (defaults to the current ref)
+                required: false
+                type: string
+
+permissions:
+    contents: write
+    packages: write
+
+concurrency:
+    group: release-${{ github.ref }}
+    cancel-in-progress: false
+
+jobs:
+    validate:
+        name: Validate release tag
+        runs-on: ubuntu-latest
+        outputs:
+            version: ${{ steps.check.outputs.version }}
+            tag: ${{ steps.check.outputs.tag }}
+        steps:
+            - uses: actions/checkout@v7
+              with:
+                  ref: ${{ inputs.release_tag || github.ref }}
+
+            - name: Validate tag against Cargo.toml
+              id: check
+              env:
+                  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+                  RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
+              run: |
+                  set -euo pipefail
+                  if [[ ! "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$ ]]; then
+                    echo "::error::invalid release tag '$RELEASE_TAG' (expected vX.Y.Z)"
+                    echo "::error::a workflow_dispatch run must pass release_tag, or be started from a vX.Y.Z tag"
+                    exit 1
+                  fi
+                  version="${RELEASE_TAG#v}"
+                  cargo_version=$(sed -n '/^\[package\]/,/^\[/s/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)
+                  if [[ "$cargo_version" != "$version" ]]; then
+                    echo "::error::tag $RELEASE_TAG does not match Cargo.toml version $cargo_version"
+                    exit 1
+                  fi
+                  gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
+                    || gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+                         --title "fastvpnrelay $version" --notes "Release $RELEASE_TAG"
+                  echo "version=$version" >> "$GITHUB_OUTPUT"
+                  echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+
+    frontend:
+        name: Build frontend assets
+        needs: validate
+        runs-on: ubuntu-latest
+        steps:
+            - uses: actions/checkout@v7
+              with:
+                  ref: ${{ needs.validate.outputs.tag }}
+
+            - uses: actions/setup-node@v7
+              with:
+                  node-version: 24
+                  cache: npm
+
+            - name: Build frontend
+              run: |
+                  npm ci
+                  npm run build
+                  rm -f public/hot
+
+            - uses: actions/upload-artifact@v4
+              with:
+                  name: release-frontend-public
+                  path: public
+                  retention-days: 1
+                  if-no-files-found: error
+
+    build:
+        name: Build and package ${{ matrix.arch }}
+        needs: [validate, frontend]
+        runs-on: ${{ matrix.runner }}
+        strategy:
+            fail-fast: false
+            matrix:
+                include:
+                    - arch: amd64
+                      target: x86_64-unknown-linux-musl
+                      runner: ubuntu-latest
+                    - arch: arm64
+                      target: aarch64-unknown-linux-musl
+                      runner: ubuntu-24.04-arm
+        env:
+            CARGO_TERM_COLOR: always
+            CARGO_INCREMENTAL: 0
+            CARGO_BUILD_BUILD_DIR: '{workspace-root}/target'
+        steps:
+            - uses: actions/checkout@v7
+              with:
+                  ref: ${{ needs.validate.outputs.tag }}
+
+            - uses: dtolnay/rust-toolchain@stable
+              with:
+                  targets: ${{ matrix.target }}
+
+            - uses: Swatinem/rust-cache@v2
+              with:
+                  key: release-${{ matrix.arch }}-musl
+                  cache-on-failure: true
+
+            - name: Install musl build tools
+              run: |
+                  sudo apt-get update
+                  sudo apt-get install -y --no-install-recommends musl-tools cmake
+
+            - uses: actions/download-artifact@v4
+              with:
+                  name: release-frontend-public
+                  path: public
+
+            - name: Build static release binary
+              run: cargo build --release --locked --target '${{ matrix.target }}' --bin fastvpnrelay
+
+            - name: Package release archive
+              env:
+                  ARCH: ${{ matrix.arch }}
+                  TARGET: ${{ matrix.target }}
+              run: |
+                  set -euo pipefail
+                  rm -rf payload "fastvpnrelay-linux-${ARCH}.tar.gz"
+                  mkdir -p payload/resources payload/public payload/profiles
+                  install -m 0755 "target/${TARGET}/release/fastvpnrelay" payload/fastvpnrelay
+                  install -m 0644 deploy/fastvpnrelay.service payload/fastvpnrelay.service
+                  install -m 0644 config/fastvpnrelay.toml payload/fastvpnrelay.toml
+                  cp -a resources/. payload/resources/
+                  cp -a public/. payload/public/
+                  cp -a config/profiles/. payload/profiles/
+                  rm -f payload/public/hot
+                  tar -C payload -czf "fastvpnrelay-linux-${ARCH}.tar.gz" \
+                    fastvpnrelay fastvpnrelay.service fastvpnrelay.toml resources public profiles
+                  sha256sum "fastvpnrelay-linux-${ARCH}.tar.gz" > "fastvpnrelay-linux-${ARCH}.sha256"
+
+            - name: Upload archive to GitHub Release
+              env:
+                  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+                  RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+                  ARCH: ${{ matrix.arch }}
+              run: |
+                  gh release upload "$RELEASE_TAG" \
+                    "fastvpnrelay-linux-${ARCH}.tar.gz" \
+                    "fastvpnrelay-linux-${ARCH}.sha256" \
+                    --repo "$GITHUB_REPOSITORY" --clobber
+
+            - uses: actions/upload-artifact@v4
+              with:
+                  name: release-package-${{ matrix.arch }}
+                  path: |
+                      fastvpnrelay-linux-${{ matrix.arch }}.tar.gz
+                      fastvpnrelay-linux-${{ matrix.arch }}.sha256
+                  retention-days: 1
+                  if-no-files-found: error
+
+    docker:
+        name: Publish multi-arch Docker image
+        needs: [validate, build]
+        runs-on: ubuntu-latest
+        steps:
+            - uses: actions/checkout@v7
+              with:
+                  ref: ${{ needs.validate.outputs.tag }}
+
+            - uses: actions/download-artifact@v4
+              with:
+                  name: release-package-amd64
+                  path: /tmp/release-amd64
+
+            - uses: actions/download-artifact@v4
+              with:
+                  name: release-package-arm64
+                  path: /tmp/release-arm64
+
+            - name: Stage prebuilt binaries and assets
+              run: |
+                  set -euo pipefail
+                  mkdir -p docker-context/amd64 docker-context/arm64
+                  for arch in amd64 arm64; do
+                    (cd "/tmp/release-${arch}" && sha256sum -c "fastvpnrelay-linux-${arch}.sha256")
+                    mkdir -p "/tmp/unpack-${arch}"
+                    tar -xzf "/tmp/release-${arch}/fastvpnrelay-linux-${arch}.tar.gz" -C "/tmp/unpack-${arch}"
+                    install -m 0755 "/tmp/unpack-${arch}/fastvpnrelay" "docker-context/${arch}/fastvpnrelay"
+                  done
+                  cp -a /tmp/unpack-amd64/public docker-context/public
+                  cp -a /tmp/unpack-amd64/resources docker-context/resources
+                  cp /tmp/unpack-amd64/fastvpnrelay.toml docker-context/fastvpnrelay.toml
+                  cp -a /tmp/unpack-amd64/profiles docker-context/profiles
+                  cp Dockerfile docker-context/Dockerfile
+
+            - uses: docker/setup-qemu-action@v3
+
+            - uses: docker/setup-buildx-action@v3
+
+            - name: Log in to GHCR
+              uses: docker/login-action@v3
+              with:
+                  registry: ghcr.io
+                  username: ${{ github.actor }}
+                  password: ${{ secrets.GITHUB_TOKEN }}
+
+            - name: Set image name
+              env:
+                  GHCR_OWNER: ${{ github.repository_owner }}
+              run: echo "IMAGE=ghcr.io/${GHCR_OWNER,,}/fastvpnrelay" >> "$GITHUB_ENV"
+
+            - name: Build and push image
+              id: push
+              uses: docker/build-push-action@v6
+              with:
+                  context: docker-context
+                  file: Dockerfile
+                  platforms: linux/amd64,linux/arm64
+                  push: true
+                  tags: |
+                      ${{ env.IMAGE }}:${{ needs.validate.outputs.version }}
+                      ${{ env.IMAGE }}:latest
+                  labels: |
+                      org.opencontainers.image.source=https://github.com/${{ github.repository }}
+                      org.opencontainers.image.revision=${{ github.sha }}
+                      org.opencontainers.image.version=${{ needs.validate.outputs.version }}
+                      org.opencontainers.image.title=fastvpnrelay
+                  cache-from: type=gha,scope=fastvpnrelay
+                  cache-to: type=gha,mode=max,scope=fastvpnrelay

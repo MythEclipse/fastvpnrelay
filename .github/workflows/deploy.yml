@@ -5,13 +5,21 @@ on:
         branches: [main]
     workflow_dispatch:
 
-permissions: {}
+permissions:
+    contents: read
+
+concurrency:
+    group: ${{ github.workflow }}-${{ github.ref }}
+    cancel-in-progress: false
+
+env:
+    CARGO_TERM_COLOR: always
+    CARGO_INCREMENTAL: 0
+    CARGO_BUILD_BUILD_DIR: '{workspace-root}/target'
 
 jobs:
     build:
         runs-on: ubuntu-latest
-        permissions:
-            contents: read
         steps:
             - uses: actions/checkout@v7
 
@@ -24,27 +32,43 @@ jobs:
               run: npm ci
 
             - name: Build frontend assets
-              run: npm run build
+              run: |
+                  npm run build
+                  rm -f public/hot
 
             - uses: dtolnay/rust-toolchain@stable
-            - uses: Swatinem/rust-cache@v2
+              with:
+                  targets: x86_64-unknown-linux-musl
 
-            - name: Build release binary
-              run: cargo build --release --locked
+            - uses: Swatinem/rust-cache@v2
+              with:
+                  key: deploy-amd64-musl
+                  cache-on-failure: true
+
+            - name: Install musl build tools
+              run: |
+                  sudo apt-get update
+                  sudo apt-get install -y --no-install-recommends musl-tools cmake
+
+            - name: Build static release binary
+              run: cargo build --release --locked --target x86_64-unknown-linux-musl --bin fastvpnrelay
 
             - name: Package artifact
               run: |
-                  mkdir -p dist
-                  install -m 0755 target/release/fastvpnrelay dist/fastvpnrelay
-                  cp deploy/fastvpnrelay.service dist/fastvpnrelay.service
-                  cp config/fastvpnrelay.toml dist/fastvpnrelay.toml
-                  cp -r resources dist/resources
-                  cp -r public dist/public
-                  cp -r config/profiles dist/profiles
-                  tar -czf dist/fastvpnrelay-linux-amd64.tar.gz -C dist \
+                  set -euo pipefail
+                  rm -rf dist
+                  mkdir -p dist/resources dist/public dist/profiles
+                  install -m 0755 target/x86_64-unknown-linux-musl/release/fastvpnrelay dist/fastvpnrelay
+                  install -m 0644 deploy/fastvpnrelay.service dist/fastvpnrelay.service
+                  install -m 0644 config/fastvpnrelay.toml dist/fastvpnrelay.toml
+                  cp -a resources/. dist/resources/
+                  cp -a public/. dist/public/
+                  cp -a config/profiles/. dist/profiles/
+                  rm -f dist/public/hot
+                  tar -C dist -czf dist/fastvpnrelay-linux-amd64.tar.gz \
                     fastvpnrelay fastvpnrelay.service fastvpnrelay.toml resources public profiles
 
-            - uses: actions/upload-artifact@v7
+            - uses: actions/upload-artifact@v4
               with:
                   name: fastvpnrelay-linux-amd64
                   path: dist/fastvpnrelay-linux-amd64.tar.gz
