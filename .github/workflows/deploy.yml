@@ -45,25 +45,25 @@ jobs:
                   key: deploy-amd64-musl
                   cache-on-failure: true
 
-            - name: Install musl build tools
+            - name: Install Zig and cargo-zigbuild for musl cross-compilation
               run: |
-                  sudo apt-get update
-                  sudo apt-get install -y --no-install-recommends musl-tools cmake clang libclang-dev
-                  # btls-sys (BoringSSL via boringtun) cross-compiles C++ through cmake,
-                  # which looks for <triple>-g++. musl-tools ships musl-gcc but no musl-g++;
-                  # create a clang++ wrapper targeting the musl sysroot.
-                  for triple in x86_64-linux-musl aarch64-linux-musl; do
-                    case "$triple" in
-                      x86_64-linux-musl)  sysroot=/usr/lib/musl ;;
-                      aarch64-linux-musl) sysroot=/usr/lib/aarch64-linux-musl ;;
-                    esac
-                    printf '#!/bin/sh\nexec clang++ --sysroot=%s --target=%s "$@"\n' "$sysroot" "$triple" \
-                      | sudo tee "/usr/bin/${triple}-g++" >/dev/null
-                    sudo chmod +x "/usr/bin/${triple}-g++"
-                  done
+                  set -euo pipefail
+                  # cargo-zigbuild wraps cargo and uses Zig as the C/C++ compiler,
+                  # handling target triple translation and cmake integration for
+                  # C/C++ dependencies (btls-sys, aws-lc-sys).
+                  # musl-tools provides the /usr/bin/x86_64-linux-musl-gcc symlink
+                  # that cargo-zigbuild's cmake toolchain references for ASM files.
+                  sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
+                  curl -fsSL https://ziglang.org/download/0.14.1/zig-x86_64-linux-0.14.1.tar.xz \
+                    | tar -xJ -C /tmp
+                  sudo ln -sf /tmp/zig-x86_64-linux-0.14.1/zig /usr/local/bin/zig
+                  zig version
+                  cargo install cargo-zigbuild --locked
+                  cargo zigbuild --help | head -1
 
             - name: Build static release binary
-              run: cargo build --release --locked --target x86_64-unknown-linux-musl --bin fastvpnrelay
+              run: cargo zigbuild --release --locked --target x86_64-unknown-linux-musl --bin fastvpnrelay
+
 
             - name: Package artifact
               run: |
