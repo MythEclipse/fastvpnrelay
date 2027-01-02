@@ -13,6 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Authenticated public HTTPS proxy relay in front of the private FastVPN egress.** A Rust/Tokio/rustls relay serves `HTTPS_PROXY` on `:18443` with Caddy-managed TLS hot-reload, a loopback-only HTTP proxy on `:18890`, and a loopback admin API on `:18900` (`/health`, `/status`, `/metrics`, `POST /rotate`). Clients authenticate with revocable relay tokens whose SHA-256 hashes live in `/etc/fastvpnrelay/tokens.json`; the VPN credentials and `:18888` upstream stay on orangevps.
 - **SSRF, rate-limit and concurrency protections.** Private/loopback/link-local/CGNAT/metadata addresses and risky ports are denied before dialing, DNS is validated and pinned to the resolved IP for upstream CONNECT, and keys carry per-minute and concurrency caps with hot reload for revocation.
 - **CI, artifact deployment and verification manifest.** GitHub Actions runs `cargo fmt`, `cargo clippy` and `cargo test`, builds the release binary, and triggers a restricted forced command on orangevps that downloads the artifact with `gh`, swaps `/opt/fastvpnrelay/current`, and restarts `fastvpnrelay.service` with a `/health` check. `.hermes/environment.json` pins the local verification readiness probe to `/health` on port `18900`.
+- **Tag-driven releases and multi-arch container image.** `release.yml` validates the `v*` tag against `Cargo.toml`, builds static musl binaries once for amd64 and arm64, attaches `fastvpnrelay-linux-<arch>.tar.gz` plus SHA-256 checksums to the GitHub Release, and publishes `ghcr.io/mytheclipse/fastvpnrelay:<version>` / `:latest` for `linux/amd64` and `linux/arm64` from a single-stage `alpine:3.21` `Dockerfile` with `ca-certificates`, a non-root user and a `/health` check.
+
+### Changed
+
+- **Unified CI/CD pipeline.** `ci.yml` builds frontend assets once and shares them with the Rust checks; `deploy.yml` now builds a static `x86_64-unknown-linux-musl` release binary and uploads the same `fastvpnrelay-linux-amd64` artifact consumed by the orangevps forced command.
 
 ### Fixed
 
