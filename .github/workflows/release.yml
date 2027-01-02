@@ -132,34 +132,25 @@ jobs:
                       # cc-rs/cmake pass Rust-style --target=x86_64-unknown-linux-musl;
                       # Zig expects -target x86_64-linux-musl (without "unknown").
                       # Use a Python wrapper to reliably strip and translate the flag.
-                      sudo tee "/usr/local/bin/${triple}-${suffix}" >/dev/null <<'PYEOF'
-                  #!/usr/bin/env python3
-                  import subprocess, sys, os
-                  triple = os.path.basename(sys.argv[0])
-                  # x86_64-linux-musl-gcc → x86_64-linux-musl
-                  # aarch64-linux-musl-g++ → aarch64-linux-musl
-                  if triple.endswith("-gcc"):
-                      lang = "cc"
-                      triple = triple[:-4]
-                  elif triple.endswith("-g++"):
-                      lang = "c++"
-                      triple = triple[:-4]
-                  else:
-                      lang = "cc"
-                  args = []
-                  i = 1
-                  while i < len(sys.argv):
-                      a = sys.argv[i]
-                      if a.startswith("--target="):
-                          i += 1
-                          continue
-                      if a == "--target":
-                          i += 2
-                          continue
-                      args.append(a)
-                      i += 1
-                  os.execv("/usr/local/bin/zig", ["zig", lang, "-target", triple] + args)
-                  PYEOF
+                      # Write a bash wrapper that strips cc-rs --target flags and
+                      # translates Rust triple to Zig triple, then execs zig.
+                      # The lang and triple are baked in at write time.
+                      case "$suffix" in
+                        gcc) lang=cc ;;
+                        g++) lang=c++ ;;
+                      esac
+                      printf '%s\n' \
+                        '#!/bin/bash' \
+                        'args=()' \
+                        'while [ "$#" -gt 0 ]; do' \
+                        '  case "$1" in' \
+                        '    --target=*) shift ;;' \
+                        '    --target) shift 2 ;;' \
+                        '    *) args+=("$1"); shift ;;' \
+                        '  esac' \
+                        'done' \
+                        "exec /usr/local/bin/zig $lang -target $triple "\${args[@]}"" \
+                        | sudo tee "/usr/local/bin/${triple}-${suffix}" >/dev/null
                       sudo chmod +x "/usr/local/bin/${triple}-${suffix}"
                     done
                   done
